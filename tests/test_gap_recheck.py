@@ -90,7 +90,7 @@ class GapRecheckTests(unittest.TestCase):
             ),
         )
 
-    def validate(self, samples, diagnostics, opening_estimate_ms=5360):
+    def validate(self, samples, diagnostics, opening_estimate_ms=10038):
         return analysis.validate_gap_with_later_samples(
             samples,
             diagnostics,
@@ -111,12 +111,32 @@ class GapRecheckTests(unittest.TestCase):
         suggested, status, evaluations = self.validate(
             [middle, end],
             [middle_diagnostic, end_diagnostic],
+            opening_estimate_ms=10025,
         )
 
-        self.assertAlmostEqual(suggested, 10038)
-        self.assertIn("Confirmed using the normal GAP evaluation", status)
-        self.assertIn("opening estimate was 5360 ms", status)
+        self.assertEqual(suggested, 10025)
+        self.assertIn("Opening GAP estimate confirmed", status)
+        self.assertIn("opening estimate 10025 ms", status)
         self.assertEqual([evaluation.confidence for evaluation in evaluations], ["High", "High"])
+
+    def test_uses_later_median_when_opening_estimate_differs(self) -> None:
+        middle, middle_diagnostic = self.make_timing_section(
+            "50% (middle)", 10040, chart_start=150,
+        )
+        end, end_diagnostic = self.make_timing_section(
+            "90% (end)", 10036, chart_start=269,
+        )
+
+        suggested, status, _ = self.validate(
+            [middle, end],
+            [middle_diagnostic, end_diagnostic],
+            opening_estimate_ms=5360,
+        )
+
+        self.assertEqual(suggested, 10038)
+        self.assertIn("Middle/end samples confirmed a different GAP", status)
+        self.assertIn("later median 10038 ms", status)
+        self.assertIn("Using the later median", status)
 
     def test_rejects_missing_weak_and_drifting_later_samples(self) -> None:
         middle, middle_diagnostic = self.make_timing_section(
@@ -152,7 +172,7 @@ class GapRecheckTests(unittest.TestCase):
         self.assertIsNone(drift_gap)
         self.assertIn("suggesting timing drift", drift_status)
 
-    def test_large_opening_correction_reuses_later_samples_and_updates_gap(self) -> None:
+    def test_large_opening_correction_preserves_opening_gap_after_recheck(self) -> None:
         chart_path = Path("/charts/song.txt")
         audio_path = Path("/audio/song.wav")
         chart_words = [
@@ -162,10 +182,10 @@ class GapRecheckTests(unittest.TestCase):
         ]
         opening_audio = [analysis.AudioWord("one", 10.0, 10.2, 0)]
         middle_sample, middle_diagnostic = self.make_timing_section(
-            "50% (middle)", 10040, chart_start=150,
+            "50% (middle)", 5300, chart_start=150,
         )
         end_sample, end_diagnostic = self.make_timing_section(
-            "90% (end)", 10036, chart_start=269,
+            "90% (end)", 5340, chart_start=269,
         )
         later_samples = [middle_sample, end_sample]
         later_diagnostics = [middle_diagnostic, end_diagnostic]
@@ -237,11 +257,17 @@ class GapRecheckTests(unittest.TestCase):
             progress_output.getvalue(),
         )
         self.assertTrue(result.gap_recheck_triggered)
-        self.assertEqual(result.suggested_gap_ms, 10038)
-        self.assertEqual(result.correction_ms, 38)
+        self.assertEqual(result.suggested_gap_ms, 5360)
+        self.assertEqual(result.correction_ms, -4640)
         self.assertEqual(result.confidence, "High")
         self.assertEqual(len(result.gap_recheck_samples), 2)
         self.assertEqual(len(result.gap_recheck_evaluations), 2)
+        self.assertEqual(
+            analysis.format_review_report_entry(result),
+            "Audio: /audio/song.wav\n"
+            "GAP Correction: -4640 ms\n"
+            "Confidence: High (retry confirmed opening estimate)\n\n",
+        )
 
     def test_bpm_suggestion_uses_final_gap_confidence(self) -> None:
         chart_path = Path("/charts/song.txt")
@@ -253,10 +279,10 @@ class GapRecheckTests(unittest.TestCase):
         ]
         opening_audio = [analysis.AudioWord("one", 10.0, 10.2, 0)]
         middle_sample, middle_diagnostic = self.make_timing_section(
-            "50% (middle)", 10040, chart_start=150,
+            "50% (middle)", 5350, chart_start=150,
         )
         end_sample, end_diagnostic = self.make_timing_section(
-            "90% (end)", 10036, chart_start=269,
+            "90% (end)", 5370, chart_start=269,
         )
         later_samples = [middle_sample, end_sample]
         later_diagnostics = [middle_diagnostic, end_diagnostic]
@@ -372,11 +398,16 @@ class GapRecheckTests(unittest.TestCase):
         )
         review_report = analysis.format_review_report_entry(result)
 
-        for report in (main_report, review_report):
-            self.assertIn("Opening GAP estimate: 5360 ms", report)
-            self.assertIn("suggesting timing drift", report)
-            self.assertIn("50% (middle)", report)
-            self.assertIn("90% (end)", report)
+        self.assertIn("Opening GAP estimate: 5360 ms", main_report)
+        self.assertIn("suggesting timing drift", main_report)
+        self.assertIn("50% (middle)", main_report)
+        self.assertIn("90% (end)", main_report)
+        self.assertEqual(
+            review_report,
+            "Audio: /audio/song.wav\n"
+            "GAP Correction: -4640 ms (withheld)\n"
+            "Confidence: Low (retry indicates timing drift)\n\n",
+        )
 
 
 if __name__ == "__main__":

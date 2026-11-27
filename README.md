@@ -217,13 +217,18 @@ The command also prints progress and both report locations to the terminal.
 When an opening GAP estimate differs from the current `#GAP` by more than
 3,000 ms, the tool rechecks it using the existing 45-second middle and end BPM
 sample windows, but evaluates each sample with the normal GAP confidence
-criteria. It accepts a later GAP only when both section evaluations are Medium
-or High confidence, are at least 30 chart seconds apart, and their GAP
-estimates differ by no more than 300 ms. If either sample is unavailable,
-fails the GAP criteria, or the estimates suggest timing drift, the GAP
-suggestion is withheld. The main and companion review reports record the
-opening estimate, each section's GAP evaluation, and any reason the recheck
-could not confirm a GAP.
+criteria. Both section evaluations must be Medium or High confidence, span at
+least 30 chart seconds, and have GAP estimates within 300 ms of each other. If
+their median is within 300 ms of the opening estimate, the tool keeps the
+opening estimate as the GAP suggestion for writing. If the later median
+differs, it uses that median, provided both section evaluations passed. If
+either sample is unavailable, fails the GAP criteria, or the estimates suggest
+timing drift, the GAP suggestion is withheld. The main report records every
+triggered recheck, including the opening estimate, each section's GAP
+evaluation, and any reason it could not confirm a GAP. The compact review
+report includes eligible corrections, timing-drift warnings, and unresolved
+rechecks. A confirmed correction under 1,000 ms is omitted unless there is a
+timing-drift warning.
 
 The main report header records the full command line used to run the analysis
 and lists defaults for options omitted from it. Omitted opening-window options

@@ -1595,14 +1595,26 @@ def validate_gap_with_later_samples(
             "suggesting timing drift (possibly a BPM mismatch)."
         ), evaluations
 
-    suggested_gap_ms = statistics.median([middle_gap, end_gap])
+    later_gap = statistics.median([middle_gap, end_gap])
+    opening_difference = abs(later_gap - opening_estimate_ms)
+    if opening_difference <= MAX_GAP_RECHECK_GAP_DIFFERENCE_MS:
+        status = (
+            "Opening GAP estimate confirmed using the normal GAP evaluation "
+            "on middle/end samples: "
+            f"{middle_gap:.0f} ms and {end_gap:.0f} ms "
+            f"(later median {later_gap:.0f} ms; opening estimate "
+            f"{opening_estimate_ms:.0f} ms). Keeping the opening estimate."
+        )
+        return opening_estimate_ms, status, evaluations
+
     status = (
-        "Confirmed using the normal GAP evaluation on middle/end samples: "
+        "Middle/end samples confirmed a different GAP using the normal GAP "
+        "evaluation: "
         f"{middle_gap:.0f} ms and {end_gap:.0f} ms "
-        f"(combined GAP {suggested_gap_ms:.0f} ms); opening estimate was "
-        f"{opening_estimate_ms:.0f} ms."
+        f"(later median {later_gap:.0f} ms; opening estimate "
+        f"{opening_estimate_ms:.0f} ms). Using the later median."
     )
-    return suggested_gap_ms, status, evaluations
+    return later_gap, status, evaluations
 
 
 def select_bpm_sample_windows(
@@ -3842,7 +3854,7 @@ def format_report(
 
 
 def format_review_report_entry(result: Analysis) -> str:
-    """Format a review entry for a failed analysis, large correction, or drift."""
+    """Format a compact review entry for a failure, large correction, or drift."""
     failed_analysis = result.status == "Analysis failed"
     eligible_gap = (
         result.audio_path is not None
@@ -3852,59 +3864,82 @@ def format_review_report_entry(result: Analysis) -> str:
         and abs(result.correction_ms) >= 1000
         and result.confidence in {"High", "Medium"}
     )
+    recheck_needs_review = result.gap_recheck_triggered and not (
+        result.confidence in {"High", "Medium"}
+        and result.correction_ms is not None
+        and math.isfinite(result.correction_ms)
+        and abs(result.correction_ms) < 1000
+        and not result.gap_drift_warning
+    )
     if (
         not failed_analysis
         and not eligible_gap
         and not result.gap_drift_warning
-        and not result.gap_recheck_triggered
+        and not recheck_needs_review
     ):
         return ""
 
-    lines = [
-        f"Chart: {result.chart_path}",
-        f"Audio: {result.audio_path or 'Not found'}",
-    ]
+    lines = (
+        [f"Chart: {result.chart_path}", f"Audio: {result.audio_path or 'Not found'}"]
+        if failed_analysis
+        else [f"Audio: {result.audio_path or 'Not found'}"]
+    )
     if failed_analysis:
         failure_reason = (result.reason or "No additional details").splitlines()[0]
         lines.extend([
             "Analysis failed",
             f"Reason: {failure_reason}",
         ])
-    if eligible_gap:
-        lines.extend([
-            f"GAP Correction: {result.correction_ms:+.0f} ms",
-            f"Confidence: {result.confidence}",
-        ])
-    if result.gap_recheck_triggered:
-        if not eligible_gap:
-            lines.append(f"Confidence: {result.confidence}")
-        lines.append(
-            (
-                f"Opening GAP estimate: {result.gap_opening_estimate_ms:.0f} ms "
-                f"(correction {result.gap_opening_correction_ms:+.0f} ms)"
-                if result.gap_opening_estimate_ms is not None
-                and result.gap_opening_correction_ms is not None
-                else "Opening GAP estimate: unavailable"
+
+    has_gap_review = eligible_gap or recheck_needs_review or bool(result.gap_drift_warning)
+    if has_gap_review:
+        if result.correction_ms is None or not math.isfinite(result.correction_ms):
+            correction_text = "GAP Correction: Not calculated"
+        else:
+            correction_text = (
+                f"GAP Correction: {result.correction_ms:+.0f} ms"
             )
-        )
-        for sample in result.gap_recheck_samples:
-            lines.append(
-                f"{sample.label} GAP sample: {sample.offset_ms:+.0f} ms; "
-                f"{sample.match_count} matches; "
-                f"offset MAD {sample.spread_ms:.0f} ms"
-            )
-        for evaluation in result.gap_recheck_evaluations:
-            lines.append(
-                f"{evaluation.label} GAP evaluation: "
-                f"{format_ms(evaluation.suggested_gap_ms)}; "
-                f"confidence {evaluation.confidence}; {evaluation.reason}"
-            )
-        lines.append(
-            "GAP verification: "
-            f"{result.gap_recheck_status or 'Not completed.'}"
-        )
-    if result.gap_drift_warning:
-        lines.append(f"Warning: {result.gap_drift_warning}")
+            if (
+                result.gap_recheck_triggered
+                and result.confidence not in {"High", "Medium"}
+            ):
+                correction_text += " (withheld)"
+            elif (
+                result.gap_drift_warning
+                and not eligible_gap
+                and not result.gap_recheck_triggered
+            ):
+                correction_text += " (below review threshold)"
+        lines.append(correction_text)
+
+    if has_gap_review:
+        confidence_text = result.confidence
+        if recheck_needs_review:
+            recheck_status = result.gap_recheck_status.casefold()
+            if result.confidence in {"High", "Medium"}:
+                if "using the later median" in recheck_status:
+                    detail = "later median used"
+                elif "keeping the opening estimate" in recheck_status:
+                    detail = "retry confirmed opening estimate"
+                else:
+                    detail = "retry passed"
+            elif "timing drift" in recheck_status:
+                detail = "retry indicates timing drift"
+            elif "opening gap estimate" in recheck_status:
+                detail = "retry did not confirm opening estimate"
+            else:
+                detail = "retry could not confirm GAP"
+            confidence_text += f" ({detail})"
+        elif result.gap_drift_warning:
+            confidence_text += " (opening timing-drift warning)"
+        if (
+            result.gap_recheck_triggered
+            and result.gap_drift_warning
+            and "timing drift" not in confidence_text.casefold()
+        ):
+            confidence_text += "; opening timing-drift warning"
+        lines.append(f"Confidence: {confidence_text}")
+
     return "\n".join(lines) + "\n\n"
 
 
@@ -4199,8 +4234,9 @@ def main() -> int:
         ):
             report_file.write(format_report([], args))
             review_report_file.write(
-                "Songs with recommended GAP corrections of at least 1,000 ms "
-                "or a possible opening timing-drift warning\n\n"
+                "Songs with recommended GAP corrections of at least 1,000 ms, "
+                "possible opening timing-drift warnings, or unresolved large "
+                "GAP rechecks\n\n"
             )
             song_durations: list[float] = []
 

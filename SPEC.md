@@ -139,15 +139,20 @@ outcomes clear.
    3000 ms in magnitude, re-use the BPM middle and end windows to independently
    calculate GAP suggestions with the normal GAP evaluator, whether or not
    `--bpm` was requested. Require both section evaluations to be Medium or High
-   confidence, span at least 30 chart seconds, and agree within 300 ms. If
-   they pass, use the median of the two section GAP suggestions. If either
-   sample is unavailable, fails the normal GAP criteria, or the estimates
-   differ by more than 300 ms, treat the GAP as unconfirmed, set confidence
-   Low, withhold it from normal GAP recommendations, and report each section's
-   GAP confidence and reason in both reports. The difference is treated as
-   possible timing drift, which may indicate a BPM mismatch. A proposed
-   absolute correction above `--max-correction-ms` (default `15000`) is Low
-   confidence and is withheld from normal GAP recommendations.
+   confidence, span at least 30 chart seconds, agree with each other within
+   300 ms. If the median later GAP is
+   within 300 ms of the opening estimate, retain the opening estimate as the
+   GAP suggestion for writing. If the median differs by more than 300 ms, use
+   the median of the middle/end estimates, provided both pass the normal GAP
+   criteria. If either sample is unavailable, fails the normal GAP criteria,
+   or the middle/end estimates disagree by more than 300 ms, treat the GAP as
+   unconfirmed, set confidence Low, withhold it from normal GAP
+   recommendations, and report each section's GAP confidence and reason in
+   the main report; summarize the outcome in the review report's confidence
+   line. Disagreement between sections is treated as possible timing
+   drift, which may indicate a BPM mismatch. A proposed absolute correction
+   above `--max-correction-ms` (default `15000`) is Low confidence and is
+   withheld from normal GAP recommendations.
 6. GAP confidence rules:
    - Low if there are fewer than three ordered matches, fewer than two
      context-supported informative matches, no supported phrase group,
@@ -254,9 +259,11 @@ outcomes clear.
 4. The review report includes eligible Medium/High GAP suggestions whose
    absolute correction is at least 1000 ms, and every chart that triggers the
    opening timing-drift warning, regardless of GAP suggestion eligibility. It
-   also includes every chart whose opening GAP correction exceeds 3000 ms and
-   triggers a later GAP recheck, including cases where the recheck cannot
-   calculate or confirm a GAP.
+   also includes large GAP rechecks that cannot calculate or confirm a GAP.
+   Omit a confirmed Medium/High recheck result when its final correction is
+   under 1000 ms, unless the chart has an opening timing-drift warning.
+   Format GAP review entries with only audio path, GAP correction, and
+   confidence; summarize recheck outcomes in the confidence field.
 5. Include original and current GAP and BPM values as adjacent pairs, with the
    original value first. Current values must reflect successful chart writes;
    when no value is written, current equals original. Include suggested values,

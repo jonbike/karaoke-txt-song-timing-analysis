@@ -54,7 +54,6 @@ class ReviewReportTests(unittest.TestCase):
 
         self.assertEqual(
             analysis.format_review_report_entry(result),
-            "Chart: /charts/song.txt\n"
             "Audio: /audio/song.mp3\n"
             "GAP Correction: +1000 ms\n"
             "Confidence: High\n\n",
@@ -107,6 +106,118 @@ class ReviewReportTests(unittest.TestCase):
         self.assertTrue(
             all(not analysis.format_review_report_entry(result) for result in results)
         )
+
+    def test_excludes_confirmed_small_gap_recheck_from_review_file(self) -> None:
+        result = analysis.Analysis(
+            chart_path=Path("/charts/song.txt"),
+            audio_path=Path("/audio/song.mp3"),
+            old_gap_ms=10000,
+            bpm=120,
+            status="Analyzed",
+            suggested_gap_ms=10500,
+            correction_ms=500,
+            confidence="High",
+            gap_recheck_triggered=True,
+            gap_recheck_status="Using the later median.",
+        )
+
+        self.assertEqual(analysis.format_review_report_entry(result), "")
+
+    def test_main_writes_compact_gap_recheck_entry_to_review_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "songs"
+            source.mkdir()
+            chart_path = source / "song.txt"
+            chart_path.write_text("#TITLE:Test\n", encoding="utf-8")
+            report_path = root / "gap_report.txt"
+            result = analysis.Analysis(
+                chart_path=chart_path,
+                audio_path=Path("/audio/song.m4a"),
+                old_gap_ms=10000,
+                bpm=120,
+                status="Analysis complete",
+                suggested_gap_ms=12537,
+                correction_ms=2537,
+                confidence="High",
+                reason="Later GAP validation passed.",
+                gap_recheck_triggered=True,
+                gap_opening_estimate_ms=14000,
+                gap_opening_correction_ms=4000,
+                gap_recheck_status=(
+                    "Middle/end samples confirmed a different GAP; "
+                    "later median 12537 ms. Using the later median."
+                ),
+                gap_recheck_samples=[
+                    analysis.BpmSample(
+                        label="50% (middle)",
+                        chart_time_seconds=150,
+                        offset_ms=12520,
+                        match_count=48,
+                        spread_ms=40,
+                    ),
+                    analysis.BpmSample(
+                        label="90% (end)",
+                        chart_time_seconds=270,
+                        offset_ms=12554,
+                        match_count=48,
+                        spread_ms=42,
+                    ),
+                ],
+                gap_recheck_evaluations=[
+                    analysis.GapRecheckEvaluation(
+                        label="50% (middle)",
+                        suggested_gap_ms=12520,
+                        correction_ms=2520,
+                        confidence="High",
+                        reason="Middle GAP evidence is strong.",
+                    ),
+                    analysis.GapRecheckEvaluation(
+                        label="90% (end)",
+                        suggested_gap_ms=12554,
+                        correction_ms=2554,
+                        confidence="High",
+                        reason="End GAP evidence is strong.",
+                    ),
+                ],
+            )
+
+            output = io.StringIO()
+            with (
+                patch(
+                    "sys.argv",
+                    [
+                        "karaoke_txt_song_timing_analysis.py",
+                        "--source",
+                        str(source),
+                        "--report",
+                        str(report_path),
+                    ],
+                ),
+                patch.object(
+                    analysis,
+                    "analyze_chart_in_child_process",
+                    return_value=result,
+                ),
+                contextlib.redirect_stdout(output),
+            ):
+                self.assertEqual(analysis.main(), 0)
+
+            review_path = root / "gap_report_review.txt"
+            review = review_path.read_text(encoding="utf-8")
+            self.assertEqual(
+                review,
+                "Songs with recommended GAP corrections of at least 1,000 ms, "
+                "possible opening timing-drift warnings, or unresolved large "
+                "GAP rechecks\n\n"
+                "Audio: /audio/song.m4a\n"
+                "GAP Correction: +2537 ms\n"
+                "Confidence: High (later median used)\n\n",
+            )
+            main_report = report_path.read_text(encoding="utf-8")
+            self.assertIn("Opening GAP estimate: 14000 ms", main_report)
+            self.assertIn("50% (middle) GAP evaluation:", main_report)
+            self.assertIn("90% (end) GAP evaluation:", main_report)
 
     def test_main_writes_filtered_review_report_next_to_normal_report(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -200,7 +311,10 @@ class ReviewReportTests(unittest.TestCase):
             self.assertIn("Confidence: High", review)
             self.assertNotIn("song_1.mp3", review)
             self.assertIn("Audio: /audio/song_2.mp3", review)
-            self.assertIn("sustained -2,750 ms trend", review)
+            self.assertIn(
+                "Confidence: Low (opening timing-drift warning)",
+                review,
+            )
             self.assertIn(f"Chart: {charts[3]}", review)
             self.assertIn("Analysis failed", review)
             self.assertIn("Reason: RuntimeError: CUDA kernel failed.", review)

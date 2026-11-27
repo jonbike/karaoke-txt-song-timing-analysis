@@ -2,6 +2,15 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.7
+
+- Require reliable later GAP samples before writing a large correction; keep
+  the opening estimate when confirmed, otherwise use the later median.
+- Keep companion review entries compact and summarize recheck outcomes in the
+  confidence line.
+- Omit confirmed GAP rechecks with corrections under 1,000 ms unless an
+  opening timing-drift warning also applies.
+
 ## 0.3.6
 
 - Cross-check opening GAP corrections larger than 3 seconds against the BPM

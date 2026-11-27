@@ -114,8 +114,16 @@ class GapDriftWarningTests(unittest.TestCase):
 
         self.assertIn(f"Warning: {warning}", report)
         self.assertIn("Audio: /audio/song.mp3", review_entry)
-        self.assertIn(f"Warning: {warning}", review_entry)
-        self.assertNotIn("GAP Correction:", review_entry)
+        self.assertIn(
+            "GAP Correction: Not calculated",
+            review_entry,
+        )
+        self.assertIn(
+            "Confidence: Low (opening timing-drift warning)",
+            review_entry,
+        )
+        self.assertNotIn("Warning:", review_entry)
+        self.assertNotIn("Chart:", review_entry)
 
 
 if __name__ == "__main__":
