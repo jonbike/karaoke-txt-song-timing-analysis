@@ -209,9 +209,21 @@ new chart value as current. A companion report with `_review` appended to the
 filename is also created or overwritten (for example, `gap_report.txt` produces
 `gap_report_review.txt`). It lists eligible Medium/High GAP suggestions whose
 absolute correction is at least 1,000 ms, every song that triggers the opening
-timing-drift warning described below, and every failed analysis with its chart
-path and failure reason. Both reports are updated after each song is processed.
+timing-drift warning described below, every song that triggers a later GAP
+recheck, and every failed analysis with its chart path and failure reason.
+Both reports are updated after each song is processed.
 The command also prints progress and both report locations to the terminal.
+
+When an opening GAP estimate differs from the current `#GAP` by more than
+3,000 ms, the tool rechecks it using the existing 45-second middle and end BPM
+sample windows, but evaluates each sample with the normal GAP confidence
+criteria. It accepts a later GAP only when both section evaluations are Medium
+or High confidence, are at least 30 chart seconds apart, and their GAP
+estimates differ by no more than 300 ms. If either sample is unavailable,
+fails the GAP criteria, or the estimates suggest timing drift, the GAP
+suggestion is withheld. The main and companion review reports record the
+opening estimate, each section's GAP evaluation, and any reason the recheck
+could not confirm a GAP.
 
 The main report header records the full command line used to run the analysis
 and lists defaults for options omitted from it. Omitted opening-window options
@@ -256,9 +268,10 @@ were meaningfully changed. To write smaller changes, add
 BPM analysis is optional (`--bpm`) and samples selected parts of each song.
 Check BPM suggestions and their separate BPM confidence in the main report;
 the companion `_review` report is focused on failed analyses, GAP corrections,
-and timing-drift warnings. A BPM estimate can have high BPM confidence but
-still be diagnostic-only when GAP confidence is too low. Even a confident BPM
-suggestion is worth checking by listening. If you enable `--write-bpm`, the
+GAP checks triggered by large corrections, and timing-drift warnings. A BPM
+estimate can have high BPM confidence but still be diagnostic-only when GAP
+confidence is too low. Even a confident BPM suggestion is worth checking by
+listening. If you enable `--write-bpm`, the
 tool updates an eligible BPM and runs one more analysis to recalculate GAP and
 verify BPM; it does not apply another BPM correction in that same run. Review
 the result and run the tool again if another adjustment seems warranted. Songs
@@ -443,8 +456,10 @@ localized outlier.
   third word's chart time. This allows long intros, including starts later than
   90 seconds, to be analyzed without extending the chart window by the current
   `#GAP`. Configured windows are never shortened. When BPM verification is off,
-  Demucs is run on a temporary audio clip one second longer than the selected
-  audio window; with `--bpm`, it uses the full audio to allow later samples.
+  Demucs is normally run on a temporary audio clip one second longer than the
+  selected audio window. If the opening GAP correction exceeds 3,000 ms, the
+  tool also separates the full track for the later GAP recheck; with `--bpm`,
+  the full audio is already available for later samples.
   It does not transcribe the entire song for the GAP estimate.
 - Charts without a valid BPM, GAP, lyric timings, or matching audio cannot
   produce a GAP suggestion. The report records the reason.

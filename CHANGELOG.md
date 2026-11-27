@@ -2,6 +2,12 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.6
+
+- Cross-check opening GAP corrections larger than 3 seconds against the BPM
+  middle and end samples using the normal GAP confidence criteria, withholding
+  unconfirmed suggestions and logging the recheck in both reports.
+
 ## 0.3.5
 
 - Automatically extend omitted opening-window options to cover late opening

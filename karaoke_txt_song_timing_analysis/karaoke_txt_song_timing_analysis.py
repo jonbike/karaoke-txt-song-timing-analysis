@@ -117,6 +117,8 @@ MIN_GAP_DRIFT_MS = 1000.0
 MAX_GAP_DRIFT_RESIDUAL_MAD_MS = 1000.0
 GAP_MATCH_CONTEXT_RADIUS_SECONDS = 8.0
 GAP_MATCH_CONTEXT_TOLERANCE_MS = 600.0
+GAP_RECHECK_TRIGGER_MS = 3000.0
+MAX_GAP_RECHECK_GAP_DIFFERENCE_MS = 300.0
 MIN_BPM_STRONG_SAMPLE_MATCHES = 40
 MAX_BPM_STRONG_SAMPLE_SPREAD_MS = 200.0
 
@@ -182,6 +184,17 @@ class BpmSampleDiagnostic:
 
 
 @dataclass
+class GapRecheckEvaluation:
+    """A later section evaluated with the normal GAP confidence rules."""
+
+    label: str
+    suggested_gap_ms: float | None
+    correction_ms: float | None
+    confidence: str
+    reason: str
+
+
+@dataclass
 class Analysis:
     """Analysis results, diagnostics, and write statuses for one chart."""
 
@@ -201,6 +214,12 @@ class Analysis:
     confidence: str = "Not assessed"
     reason: str = ""
     gap_drift_warning: str = ""
+    gap_recheck_triggered: bool = False
+    gap_opening_estimate_ms: float | None = None
+    gap_opening_correction_ms: float | None = None
+    gap_recheck_status: str = ""
+    gap_recheck_samples: list[BpmSample] = field(default_factory=list)
+    gap_recheck_evaluations: list[GapRecheckEvaluation] = field(default_factory=list)
     audio_duration: float | None = None
     audio_opening_seconds: float | None = None
     chart_opening_seconds: float | None = None
@@ -1477,6 +1496,115 @@ def summarize_bpm_sample(label: str, matches: list[Match]) -> BpmSample | None:
     )
 
 
+def validate_gap_with_later_samples(
+    samples: list[BpmSample],
+    diagnostics: list[BpmSampleDiagnostic],
+    old_gap_ms: float,
+    threshold: float,
+    max_correction_ms: float,
+    opening_estimate_ms: float,
+) -> tuple[float | None, str, list[GapRecheckEvaluation]]:
+    """Validate a large opening correction with normal GAP evaluation rules."""
+    required_labels = ("50% (middle)", "90% (end)")
+    sample_by_label = {sample.label: sample for sample in samples}
+    diagnostic_by_label = {
+        diagnostic.label: diagnostic for diagnostic in diagnostics
+    }
+    evaluations: list[GapRecheckEvaluation] = []
+    evaluated_samples: list[BpmSample] = []
+
+    for label in required_labels:
+        diagnostic = diagnostic_by_label.get(label)
+        if diagnostic is None:
+            continue
+        suggested, correction, confidence, reason = evaluate_matches(
+            diagnostic.matches,
+            old_gap_ms=old_gap_ms,
+            threshold=threshold,
+            max_correction_ms=max_correction_ms,
+        )
+        evaluations.append(
+            GapRecheckEvaluation(
+                label=label,
+                suggested_gap_ms=suggested,
+                correction_ms=correction,
+                confidence=confidence,
+                reason=reason,
+            )
+        )
+        if suggested is not None and confidence in {"High", "Medium"}:
+            sample = sample_by_label.get(label)
+            if sample is not None:
+                evaluated_samples.append(sample)
+
+    missing_labels = [
+        label for label in required_labels
+        if label not in diagnostic_by_label
+    ]
+    if missing_labels:
+        available = ", ".join(
+            diagnostic.label for diagnostic in diagnostics
+        ) or "none"
+        return None, (
+            "Could not calculate a later GAP: both middle and end samples are "
+            f"required; unavailable: {', '.join(missing_labels)} "
+            f"(available: {available})."
+        ), evaluations
+
+    insufficient = [
+        evaluation for evaluation in evaluations
+        if evaluation.confidence not in {"High", "Medium"}
+        or evaluation.suggested_gap_ms is None
+    ]
+    if insufficient:
+        details = "; ".join(
+            f"{evaluation.label} GAP confidence is {evaluation.confidence}: "
+            f"{evaluation.reason}"
+            for evaluation in insufficient
+        )
+        return None, (
+            "Could not calculate a reliable later GAP using the normal GAP "
+            f"criteria: {details}"
+        ), evaluations
+
+    if len(evaluated_samples) != len(required_labels):
+        return None, (
+            "Could not calculate a reliable later GAP: a middle/end timing "
+            "summary is unavailable."
+        ), evaluations
+
+    middle, end = evaluated_samples
+    sample_span = abs(end.chart_time_seconds - middle.chart_time_seconds)
+    if sample_span < 30.0:
+        return None, (
+            "Could not calculate a reliable later GAP: middle and end samples "
+            f"span only {sample_span:.1f} chart seconds (needs at least 30)."
+        ), evaluations
+
+    evaluation_by_label = {
+        evaluation.label: evaluation for evaluation in evaluations
+    }
+    middle_gap = evaluation_by_label[required_labels[0]].suggested_gap_ms
+    end_gap = evaluation_by_label[required_labels[1]].suggested_gap_ms
+    assert middle_gap is not None and end_gap is not None
+    gap_difference = abs(end_gap - middle_gap)
+    if gap_difference > MAX_GAP_RECHECK_GAP_DIFFERENCE_MS:
+        return None, (
+            "Could not confirm one later GAP: middle and end GAP estimates "
+            f"differ by {gap_difference:.0f} ms over {sample_span:.1f} chart seconds, "
+            "suggesting timing drift (possibly a BPM mismatch)."
+        ), evaluations
+
+    suggested_gap_ms = statistics.median([middle_gap, end_gap])
+    status = (
+        "Confirmed using the normal GAP evaluation on middle/end samples: "
+        f"{middle_gap:.0f} ms and {end_gap:.0f} ms "
+        f"(combined GAP {suggested_gap_ms:.0f} ms); opening estimate was "
+        f"{opening_estimate_ms:.0f} ms."
+    )
+    return suggested_gap_ms, status, evaluations
+
+
 def select_bpm_sample_windows(
     chart_words: list[ChartWord],
     corrected_gap_ms: float,
@@ -1574,6 +1702,105 @@ def select_bpm_sample_windows(
     return windows, notes
 
 
+def collect_later_timing_samples(
+    *,
+    chart_words: list[ChartWord],
+    gap_ms: float,
+    audio_duration: float,
+    opening_seconds: float,
+    audio_path: Path,
+    detected_language: str | None,
+    args: argparse.Namespace,
+    model: Any,
+) -> tuple[list[BpmSample], list[BpmSampleDiagnostic], list[str]]:
+    """Transcribe and align the existing BPM middle/end sample windows."""
+    windows, notes = select_bpm_sample_windows(
+        chart_words=chart_words,
+        corrected_gap_ms=gap_ms,
+        audio_duration=audio_duration,
+        opening_seconds=opening_seconds,
+    )
+    if not windows:
+        return [], [], notes
+
+    transcribed_windows: dict[str, list[AudioWord]] = {}
+    sample_transcriptions: dict[str, str] = {}
+    try:
+        print("    WhisperX processing later timing samples", flush=True)
+        (
+            _,
+            _,
+            _,
+            _,
+            transcribed_windows,
+            sample_transcriptions,
+            _,
+        ) = transcribe_audio_windows(
+            audio_path=audio_path,
+            model_name=args.model,
+            language=detected_language,
+            device=args.device,
+            compute_type=args.compute_type,
+            batch_size=args.batch_size,
+            opening_seconds=0,
+            extra_windows=windows,
+            model=model,
+        )
+    except Exception as exc:
+        notes.append(
+            "Later timing sample transcription failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        if args.debug:
+            notes.append(traceback.format_exc())
+
+    samples: list[BpmSample] = []
+    diagnostics: list[BpmSampleDiagnostic] = []
+    gap_seconds = gap_ms / 1000.0
+    for label, requested_start, requested_duration in windows:
+        sample_audio = transcribed_windows.get(label, [])
+        chart_window_start = requested_start - gap_seconds
+        chart_window_end = chart_window_start + requested_duration
+        chart_sample_words = [
+            word for word in chart_words
+            if chart_window_start <= word.seconds <= chart_window_end
+        ]
+        sample_matches = local_alignment(
+            chart_sample_words,
+            prepare_audio_words_for_matching(
+                sample_audio,
+                chart_words,
+                detected_language,
+            ),
+            threshold=args.match_threshold,
+        )
+        sample = summarize_bpm_sample(label, sample_matches)
+        sample_note = ""
+        if sample:
+            samples.append(sample)
+        elif not sample_audio:
+            sample_note = "No aligned audio word timestamps were returned."
+            notes.append(f"{label}: {sample_note}")
+        else:
+            sample_note = "Fewer than 3 ordered lyric matches."
+            notes.append(f"{label}: {sample_note}")
+
+        diagnostics.append(
+            BpmSampleDiagnostic(
+                label=label,
+                audio_start=requested_start,
+                audio_end=requested_start + requested_duration,
+                chart_words=chart_sample_words,
+                transcription=sample_transcriptions.get(label, ""),
+                aligned_words=sample_audio,
+                matches=sample_matches,
+                note=sample_note,
+            )
+        )
+
+    return samples, diagnostics, notes
+
+
 def separate_vocals(
     audio_path: Path,
     device: str,
@@ -1656,6 +1883,36 @@ def create_audio_snippet(
         text=True,
     )
     return snippet_path
+
+
+def probe_audio_duration_seconds(audio_path: Path) -> float:
+    """Return the source audio duration without decoding the whole track."""
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(audio_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        duration = float(probe.stdout.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"ffprobe did not return a valid duration for {audio_path}."
+        ) from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise RuntimeError(
+            f"ffprobe returned an invalid duration for {audio_path}: {duration}."
+        )
+    return duration
 
 
 def analyze_chart(
@@ -1877,12 +2134,30 @@ def _analyze_chart_with_audio(
             f"(language: {detected_language}). {reason}"
         )
 
-    if not args.bpm:
+    large_opening_correction = (
+        suggested is not None
+        and correction is not None
+        and abs(correction) > GAP_RECHECK_TRIGGER_MS
+    )
+    analysis.gap_recheck_triggered = large_opening_correction
+    if large_opening_correction:
+        analysis.gap_opening_estimate_ms = suggested
+        analysis.gap_opening_correction_ms = correction
+        progress_stream = sys.__stdout__ or sys.stdout
+        print(
+            f"GAP retry: opening correction is {correction:+.0f} ms "
+            f"(over {GAP_RECHECK_TRIGGER_MS:.0f} ms); checking middle and end "
+            f"sections for {chart_path.name}.",
+            file=progress_stream,
+            flush=True,
+        )
+
+    if not args.bpm and not large_opening_correction:
         analysis.bpm_reason = "BPM analysis disabled; pass --bpm to enable."
         return analysis
 
     gap_for_sampling = suggested if suggested is not None else gap_ms
-    if confidence == "Low":
+    if args.bpm and confidence == "Low":
         analysis.bpm_sample_notes.append(
             "GAP confidence is Low; BPM samples will still be attempted. "
             + (
@@ -1891,23 +2166,78 @@ def _analyze_chart_with_audio(
                 else "Using the chart's current #GAP for sample placement."
             )
         )
-    elif confidence == "Not assessed":
+    elif args.bpm and confidence == "Not assessed":
         analysis.bpm_sample_notes.append(
             "GAP confidence was not assessed; using the chart's current #GAP "
             "for sample placement."
         )
 
-    if not opening_audio_words:
+    if args.bpm and not opening_audio_words:
         analysis.bpm_sample_notes.append(
             f"No aligned opening audio word timestamps were returned "
             f"(language: {detected_language}); no Beginning BPM sample is available."
         )
 
-    # Reuse the opening GAP matches as the first BPM sample; do not transcribe
-    # the opening region again just to create a separate BPM sample.
-    if chart_words:
-        beginning_matches = matches
-        beginning_sample = summarize_bpm_sample("Beginning", beginning_matches)
+    # Reuse BPM's later windows and alignments. When a large GAP correction is
+    # found without --bpm, separate the full track only for this cross-check.
+    later_samples: list[BpmSample] = []
+    later_diagnostics: list[BpmSampleDiagnostic] = []
+    selection_notes: list[str] = []
+    later_audio_path = transcription_audio_path
+    later_audio_duration = duration
+    full_vocals_temporary: Any | None = None
+    full_track_preparation_error = ""
+    if large_opening_correction and not args.bpm:
+        try:
+            full_vocals_temporary = tempfile.TemporaryDirectory(
+                prefix="karaoke-gap-recheck-"
+            )
+            print(
+                f"    Demucs processing full track for GAP recheck: "
+                f"{chart_path.name}",
+                flush=True,
+            )
+            later_audio_path = separate_vocals(
+                audio_path,
+                args.device,
+                Path(full_vocals_temporary.name),
+            )
+            later_audio_duration = probe_audio_duration_seconds(audio_path)
+        except Exception as exc:
+            full_track_preparation_error = (
+                "Could not prepare the full track for the later GAP check: "
+                f"{type(exc).__name__}: {exc}."
+            )
+            if args.debug:
+                full_track_preparation_error += "\n" + traceback.format_exc()
+
+    later_sample_error = full_track_preparation_error
+    if not full_track_preparation_error:
+        analysis.audio_duration = later_audio_duration
+        try:
+            later_samples, later_diagnostics, selection_notes = collect_later_timing_samples(
+                chart_words=chart_words,
+                gap_ms=gap_for_sampling,
+                audio_duration=later_audio_duration,
+                opening_seconds=audio_opening_seconds,
+                audio_path=later_audio_path,
+                detected_language=detected_language,
+                args=args,
+                model=transcription_model,
+            )
+        except Exception as exc:
+            later_sample_error = (
+                "Could not calculate later GAP samples: "
+                f"{type(exc).__name__}: {exc}."
+            )
+            if args.debug:
+                later_sample_error += "\n" + traceback.format_exc()
+    if full_vocals_temporary is not None:
+        full_vocals_temporary.cleanup()
+
+    if args.bpm:
+        # Reuse the opening GAP matches as the Beginning BPM sample.
+        beginning_sample = summarize_bpm_sample("Beginning", matches)
         bpm_samples: list[BpmSample] = []
         if beginning_sample:
             bpm_samples.append(beginning_sample)
@@ -1919,7 +2249,7 @@ def _analyze_chart_with_audio(
                 chart_words=opening_chart_words,
                 transcription=opening_transcriptions.get("opening", ""),
                 aligned_words=opening_audio_words,
-                matches=beginning_matches,
+                matches=matches,
                 note=(
                     ""
                     if beginning_sample
@@ -1927,91 +2257,11 @@ def _analyze_chart_with_audio(
                 ),
             )
         )
-
-        extra_windows, selection_notes = select_bpm_sample_windows(
-            chart_words=chart_words,
-            corrected_gap_ms=gap_for_sampling,
-            audio_duration=duration,
-            opening_seconds=audio_opening_seconds,
-        )
+        bpm_samples.extend(later_samples)
         analysis.bpm_sample_notes.extend(selection_notes)
-
-        transcribed_windows: dict[str, list[AudioWord]] = {}
-        sample_transcriptions: dict[str, str] = {}
-        if extra_windows:
-            try:
-                print(
-                    f"    WhisperX processing BPM samples: {chart_path.name}",
-                    flush=True,
-                )
-                (
-                    _,
-                    _,
-                    _,
-                    _,
-                    transcribed_windows,
-                    sample_transcriptions,
-                    _,
-                ) = transcribe_audio_windows(
-                    audio_path=transcription_audio_path,
-                    model_name=args.model,
-                    language=detected_language,
-                    device=args.device,
-                    compute_type=args.compute_type,
-                    batch_size=args.batch_size,
-                    opening_seconds=0,
-                    extra_windows=extra_windows,
-                    model=transcription_model,
-                )
-            except Exception as exc:
-                analysis.bpm_sample_notes.append(
-                    f"Later BPM sample transcription failed: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                if args.debug:
-                    analysis.bpm_sample_notes.append(traceback.format_exc())
-
-        for label, requested_start, requested_duration in extra_windows:
-            sample_audio = transcribed_windows.get(label, [])
-            chart_window_start = requested_start - gap_for_sampling / 1000.0
-            chart_window_end = chart_window_start + requested_duration
-            chart_sample_words = [
-                word for word in chart_words
-                if chart_window_start <= word.seconds <= chart_window_end
-            ]
-            sample_matches = local_alignment(
-                chart_sample_words,
-                prepare_audio_words_for_matching(
-                    sample_audio,
-                    chart_words,
-                    detected_language,
-                ),
-                threshold=args.match_threshold,
-            )
-            sample = summarize_bpm_sample(label, sample_matches)
-            sample_note = ""
-            if sample:
-                bpm_samples.append(sample)
-            else:
-                if not sample_audio:
-                    sample_note = "No aligned audio word timestamps were returned."
-                else:
-                    sample_note = "Fewer than 3 ordered lyric matches."
-                analysis.bpm_sample_notes.append(f"{label}: {sample_note}")
-
-            analysis.bpm_sample_diagnostics.append(
-                BpmSampleDiagnostic(
-                    label=label,
-                    audio_start=requested_start,
-                    audio_end=requested_start + requested_duration,
-                    chart_words=chart_sample_words,
-                    transcription=sample_transcriptions.get(label, ""),
-                    aligned_words=sample_audio,
-                    matches=sample_matches,
-                    note=sample_note,
-                )
-            )
-
+        if later_sample_error:
+            analysis.bpm_sample_notes.append(later_sample_error)
+        analysis.bpm_sample_diagnostics.extend(later_diagnostics)
         analysis.bpm_samples = bpm_samples
         (
             analysis.suggested_bpm,
@@ -2019,16 +2269,74 @@ def _analyze_chart_with_audio(
             analysis.bpm_confidence,
             analysis.bpm_reason,
         ) = estimate_bpm_from_samples(bpm_samples, bpm)
-        if (
-            confidence in {"Low", "Not assessed"}
-            and analysis.suggested_bpm is not None
-        ):
-            analysis.bpm_write_block_reason = (
-                f"GAP confidence is {confidence}"
+
+    if large_opening_correction:
+        analysis.gap_recheck_samples = later_samples
+        if later_sample_error:
+            verified_gap = None
+            recheck_status = later_sample_error
+        else:
+            (
+                verified_gap,
+                recheck_status,
+                analysis.gap_recheck_evaluations,
+            ) = validate_gap_with_later_samples(
+                later_samples,
+                later_diagnostics,
+                old_gap_ms=gap_ms,
+                threshold=args.match_threshold,
+                max_correction_ms=args.max_correction_ms,
+                opening_estimate_ms=suggested,
             )
-            analysis.bpm_reason += (
-                f" GAP confidence is {confidence}; BPM result is diagnostic only."
+            if verified_gap is not None:
+                if abs(verified_gap - gap_ms) > args.max_correction_ms:
+                    recheck_status = (
+                        f"{recheck_status} The confirmed correction "
+                        f"{verified_gap - gap_ms:+.0f} ms exceeds the configured "
+                        f"maximum of {args.max_correction_ms:.0f} ms."
+                    )
+                    verified_gap = None
+                else:
+                    analysis.suggested_gap_ms = verified_gap
+                    analysis.correction_ms = verified_gap - gap_ms
+                    analysis.confidence = (
+                        "High"
+                        if all(
+                            evaluation.confidence == "High"
+                            for evaluation in analysis.gap_recheck_evaluations
+                        )
+                        else "Medium"
+                    )
+
+        if verified_gap is None:
+            details = "; ".join(selection_notes)
+            if details:
+                recheck_status = f"{recheck_status} Sample details: {details}"
+            analysis.confidence = "Low"
+            analysis.reason = (
+                f"Large opening correction was not confirmed. {reason}; "
+                f"{recheck_status}"
             )
+        else:
+            analysis.reason = (
+                f"Later GAP validation passed. Opening estimate: {reason}"
+            )
+        analysis.gap_recheck_status = recheck_status
+        if not args.bpm:
+            analysis.bpm_reason = "BPM analysis disabled; pass --bpm to enable."
+
+    if (
+        args.bpm
+        and analysis.confidence in {"Low", "Not assessed"}
+        and analysis.suggested_bpm is not None
+    ):
+        analysis.bpm_write_block_reason = (
+            f"GAP confidence is {analysis.confidence}"
+        )
+        analysis.bpm_reason += (
+            f" GAP confidence is {analysis.confidence}; "
+            "BPM result is diagnostic only."
+        )
 
     return analysis
 
@@ -3086,6 +3394,30 @@ def format_summary_report(
         ])
         if result.gap_drift_warning:
             lines.append(f"Warning: {result.gap_drift_warning}")
+        if result.gap_recheck_triggered:
+            lines.extend([
+                (
+                    f"Opening GAP estimate: {result.gap_opening_estimate_ms:.0f} ms "
+                    f"(correction {result.gap_opening_correction_ms:+.0f} ms)"
+                    if result.gap_opening_estimate_ms is not None
+                    and result.gap_opening_correction_ms is not None
+                    else "Opening GAP estimate: unavailable"
+                ),
+                f"GAP verification: "
+                f"{result.gap_recheck_status or 'Not completed.'}",
+            ])
+            for sample in result.gap_recheck_samples:
+                lines.append(
+                    f"  {sample.label}: {sample.offset_ms:+.0f} ms; "
+                    f"{sample.match_count} matches; "
+                    f"offset MAD {sample.spread_ms:.0f} ms"
+                )
+            for evaluation in result.gap_recheck_evaluations:
+                lines.append(
+                    f"  {evaluation.label} GAP evaluation: "
+                    f"{format_ms(evaluation.suggested_gap_ms)}; "
+                    f"confidence {evaluation.confidence}; {evaluation.reason}"
+                )
         if args.bpm:
             if (
                 result.suggested_bpm is not None
@@ -3106,19 +3438,29 @@ def format_summary_report(
                     lines.append(bpm_change)
             else:
                 lines.extend([
-                    "Suggested #BPM: Withheld",
                     (
-                        f"BPM correction: {bpm_correction:+.3f} "
-                        "(diagnostic only)"
+                        f"Estimated #BPM (diagnostic only): "
+                        f"{result.suggested_bpm:.3f}"
+                        if result.suggested_bpm is not None
+                        else "Suggested #BPM: Withheld because the evidence is insufficient."
+                    ),
+                    (
+                        f"BPM correction (diagnostic only): {bpm_correction:+.3f}"
                         if bpm_correction is not None
                         else "BPM correction: Not assessed"
                     ),
                     f"BPM confidence: {result.bpm_confidence}",
+                    f"BPM assessment: {result.bpm_reason or 'Not assessed'}",
                 ])
                 if result.bpm_write_block_reason:
                     lines.append(
-                        "BPM update: Withheld because "
+                        "BPM suggestion: Diagnostic only because "
                         f"{result.bpm_write_block_reason}."
+                    )
+                elif result.suggested_bpm is not None:
+                    lines.append(
+                        "BPM suggestion: Diagnostic only because BPM confidence "
+                        f"is {result.bpm_confidence}."
                     )
                 bpm_change = format_bpm_change(
                     bpm_baseline,
@@ -3262,6 +3604,39 @@ def format_report(
         ])
         if result.gap_drift_warning:
             lines.append(f"Warning: {result.gap_drift_warning}")
+        if result.gap_recheck_triggered:
+            lines.extend([
+                "GAP verification (triggered by an opening correction over 3000 ms):",
+                (
+                    f"Opening GAP estimate: {result.gap_opening_estimate_ms:.0f} ms "
+                    f"(correction {result.gap_opening_correction_ms:+.0f} ms)"
+                    if result.gap_opening_estimate_ms is not None
+                    and result.gap_opening_correction_ms is not None
+                    else "Opening GAP estimate: unavailable"
+                ),
+            ])
+            if result.gap_recheck_samples:
+                lines.append(
+                    "Sample | Chart time | Median offset | Matches | Offset MAD"
+                )
+                for sample in result.gap_recheck_samples:
+                    lines.append(
+                        f"{sample.label:14} | "
+                        f"{sample.chart_time_seconds:8.2f}s | "
+                        f"{sample.offset_ms:+8.0f} ms | "
+                        f"{sample.match_count:7d} | "
+                        f"{sample.spread_ms:8.0f} ms"
+                    )
+            for evaluation in result.gap_recheck_evaluations:
+                lines.append(
+                    f"{evaluation.label} GAP evaluation: "
+                    f"{format_ms(evaluation.suggested_gap_ms)}; "
+                    f"confidence {evaluation.confidence}; {evaluation.reason}"
+                )
+            lines.append(
+                f"GAP verification result: "
+                f"{result.gap_recheck_status or 'Not completed.'}"
+            )
         if args.write_gap:
             lines.append(f"#GAP write: {result.gap_write_status}")
         if args.write_bpm:
@@ -3295,7 +3670,7 @@ def format_report(
             ])
             if result.bpm_write_block_reason:
                 lines.append(
-                    "BPM update: Withheld because "
+                    "BPM suggestion: Diagnostic only because "
                     f"{result.bpm_write_block_reason}."
                 )
             bpm_change = format_bpm_change(
@@ -3477,7 +3852,12 @@ def format_review_report_entry(result: Analysis) -> str:
         and abs(result.correction_ms) >= 1000
         and result.confidence in {"High", "Medium"}
     )
-    if not failed_analysis and not eligible_gap and not result.gap_drift_warning:
+    if (
+        not failed_analysis
+        and not eligible_gap
+        and not result.gap_drift_warning
+        and not result.gap_recheck_triggered
+    ):
         return ""
 
     lines = [
@@ -3495,6 +3875,34 @@ def format_review_report_entry(result: Analysis) -> str:
             f"GAP Correction: {result.correction_ms:+.0f} ms",
             f"Confidence: {result.confidence}",
         ])
+    if result.gap_recheck_triggered:
+        if not eligible_gap:
+            lines.append(f"Confidence: {result.confidence}")
+        lines.append(
+            (
+                f"Opening GAP estimate: {result.gap_opening_estimate_ms:.0f} ms "
+                f"(correction {result.gap_opening_correction_ms:+.0f} ms)"
+                if result.gap_opening_estimate_ms is not None
+                and result.gap_opening_correction_ms is not None
+                else "Opening GAP estimate: unavailable"
+            )
+        )
+        for sample in result.gap_recheck_samples:
+            lines.append(
+                f"{sample.label} GAP sample: {sample.offset_ms:+.0f} ms; "
+                f"{sample.match_count} matches; "
+                f"offset MAD {sample.spread_ms:.0f} ms"
+            )
+        for evaluation in result.gap_recheck_evaluations:
+            lines.append(
+                f"{evaluation.label} GAP evaluation: "
+                f"{format_ms(evaluation.suggested_gap_ms)}; "
+                f"confidence {evaluation.confidence}; {evaluation.reason}"
+            )
+        lines.append(
+            "GAP verification: "
+            f"{result.gap_recheck_status or 'Not completed.'}"
+        )
     if result.gap_drift_warning:
         lines.append(f"Warning: {result.gap_drift_warning}")
     return "\n".join(lines) + "\n\n"

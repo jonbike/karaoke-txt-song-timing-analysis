@@ -110,7 +110,9 @@ outcomes clear.
    first audio stream and choose `.mp2` for MP2 streams so the temporary file
    extension matches the copied codec; preserve existing suffix behavior for
    other codecs. A missing or failed codec probe must be reported rather than
-   guessed. With BPM enabled, preserve full audio for later samples.
+   guessed. With BPM enabled, preserve full audio for later samples. When BPM
+   is disabled but an opening correction exceeds 3000 ms, separate the full
+   track only for the GAP recheck's later samples.
 4. Match chart lyrics and aligned audio words in order using fuzzy word
    similarity. The per-match timing offset is:
 
@@ -133,9 +135,19 @@ outcomes clear.
    estimate; it must not change the estimate, confidence, or write eligibility.
    Include all warned songs in the companion review report, even when they
    would not otherwise meet its GAP-correction inclusion criteria.
-5. The default match threshold is `0.55`. A proposed absolute correction above
-   `--max-correction-ms` (default `15000`) is Low confidence and is withheld
-   from normal GAP recommendations.
+5. The default match threshold is `0.55`. When the opening correction is over
+   3000 ms in magnitude, re-use the BPM middle and end windows to independently
+   calculate GAP suggestions with the normal GAP evaluator, whether or not
+   `--bpm` was requested. Require both section evaluations to be Medium or High
+   confidence, span at least 30 chart seconds, and agree within 300 ms. If
+   they pass, use the median of the two section GAP suggestions. If either
+   sample is unavailable, fails the normal GAP criteria, or the estimates
+   differ by more than 300 ms, treat the GAP as unconfirmed, set confidence
+   Low, withhold it from normal GAP recommendations, and report each section's
+   GAP confidence and reason in both reports. The difference is treated as
+   possible timing drift, which may indicate a BPM mismatch. A proposed
+   absolute correction above `--max-correction-ms` (default `15000`) is Low
+   confidence and is withheld from normal GAP recommendations.
 6. GAP confidence rules:
    - Low if there are fewer than three ordered matches, fewer than two
      context-supported informative matches, no supported phrase group,
@@ -241,7 +253,10 @@ outcomes clear.
    entry is written may need to be retried.
 4. The review report includes eligible Medium/High GAP suggestions whose
    absolute correction is at least 1000 ms, and every chart that triggers the
-   opening timing-drift warning, regardless of GAP suggestion eligibility.
+   opening timing-drift warning, regardless of GAP suggestion eligibility. It
+   also includes every chart whose opening GAP correction exceeds 3000 ms and
+   triggers a later GAP recheck, including cases where the recheck cannot
+   calculate or confirm a GAP.
 5. Include original and current GAP and BPM values as adjacent pairs, with the
    original value first. Current values must reflect successful chart writes;
    when no value is written, current equals original. Include suggested values,

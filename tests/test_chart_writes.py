@@ -617,9 +617,14 @@ class ChartWriteTests(unittest.TestCase):
             [gap_blocked_result],
             args,
         )
+        self.assertIn(
+            "Estimated #BPM (diagnostic only): 333.152",
+            gap_blocked_report,
+        )
+        self.assertNotIn("Suggested #BPM: 333.152", gap_blocked_report)
         self.assertIn("BPM confidence: High", gap_blocked_report)
         self.assertIn(
-            "BPM update: Withheld because GAP confidence is Low.",
+            "BPM suggestion: Diagnostic only because GAP confidence is Low.",
             gap_blocked_report,
         )
 
@@ -832,7 +837,7 @@ class ChartWriteTests(unittest.TestCase):
             self.assertIn("Estimated #BPM (diagnostic only): 121.000", report)
             self.assertIn("BPM confidence: High", report)
             self.assertIn(
-                "BPM update: Withheld because GAP confidence is Low.",
+                "BPM suggestion: Diagnostic only because GAP confidence is Low.",
                 report,
             )
             self.assertIn(
