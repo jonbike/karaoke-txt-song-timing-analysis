@@ -5,9 +5,10 @@ whether the chart's `#GAP` value should be adjusted and, optionally, verify
 whether its `#BPM` should be corrected. The tool uses WhisperX transcription
 and word timestamps to compare chart lyrics with the recorded vocals, then
 writes its findings to a text report. GAP analysis uses the opening lyrics;
-optional BPM analysis samples selected sections of the song and is disabled by
-default. Demucs separates the vocals before transcription so both GAP and
-optional BPM analysis use the isolated vocal stem.
+optional BPM analysis checks consecutive 45-second sections across the full
+song and is disabled by default. Demucs separates the vocals before
+transcription so both GAP and optional BPM analysis use the isolated vocal
+stem.
 
 ## License
 
@@ -51,17 +52,17 @@ requested). It writes its `vocals.wav` stem to an isolated temporary
 directory; that directory is removed after the song has been analyzed. Demucs
 failures are reported and do not silently fall back to transcribing the
 original mix. The WhisperX transcription model is loaded once per song and
-reused for its opening and optional later BPM windows.
+reused for its opening and optional full-song BPM sections.
 When BPM analysis is disabled (the default), `ffmpeg` is used to make a
 temporary, stream-copied clip one second longer than the selected opening
 window before Demucs runs. The script probes the first audio stream to choose a
 matching snippet extension; for example, MP2 audio in a file named `.mp3` is
 written into a temporary `.mp2` snippet instead of being incorrectly muxed as
 MP3. When BPM analysis is enabled with `--bpm`, Demucs receives the full audio
-so later BPM samples remain available. If a song encounters a CUDA/GPU error
+so every BPM section remains available. If a song encounters a CUDA/GPU error
 while CUDA is selected, including WhisperX's batch-size memory error or an
-error during later BPM sample transcription, that song is retried once using
-CPU and `int8`; the next song still uses the originally selected device.
+error during full-song BPM section transcription, that song is retried once
+using CPU and `int8`; the next song still uses the originally selected device.
 
 GStreamer is not used directly by this project and does not need to be
 installed for it.
@@ -112,11 +113,28 @@ Then pass the list file as `--source`:
 poetry run python karaoke_txt_song_timing_analysis/karaoke_txt_song_timing_analysis.py --source "~/Music/unfinished-folders.txt" --report "~/Music/retry_report.txt" --language en --device cpu --model small --match-threshold 0.55
 ```
 
-The `generate_retry_list.py` helper is mainly useful when a previous run was
-stopped or ended unexpectedly and some songs remain to be processed. It
-compares the original source tree with the main report and includes charts
-missing from the report and charts whose status is not `Analysis complete`
-(including worker failures):
+To create a list of charts missing from a previous report or whose analysis
+failed, use [`generate_retry_list.py`](#retry-unfinished-song-directories),
+described in the [Tooling](#tooling) section.
+
+Audio is found from the chart's `#AUDIO` entry (or legacy `#MP3` entry), or by
+looking for a supported audio file with the same base name in the chart's
+directory. If a chart references an audio file, that reference must resolve to
+a supported audio file. MP4 containers are supported when they contain an
+audio stream. If a referenced file exists but has an unsupported extension, the
+report identifies that file type separately from a missing file.
+
+## Tooling
+
+The repository includes two helper scripts for building `--source` directory
+lists from analysis reports.
+
+### Retry unfinished song directories
+
+`generate_retry_list.py` compares the original source tree with the main
+analysis report. It lists a song directory if any chart in that directory is
+missing from the report or has a status other than `Analysis complete`. This
+is useful after an interrupted run or when a chart worker failed:
 
 ```sh
 poetry run python karaoke_txt_song_timing_analysis/generate_retry_list.py \
@@ -125,17 +143,28 @@ poetry run python karaoke_txt_song_timing_analysis/generate_retry_list.py \
   --output "~/Music/unfinished-folders.txt"
 ```
 
-The helper reports how many song directories it selected. The output must be
-outside the original source tree, and an existing output file is not replaced
-unless `--overwrite` is supplied. Inspect the generated list, then pass it to
-the analysis program as `--source` to retry those directories.
+The output contains one unique song directory per line and can be passed to
+the analysis program as `--source`. Keep it outside the scanned source tree so
+it is not mistaken for a chart on later runs. Existing output files are
+preserved unless `--overwrite` is supplied.
 
-Audio is found from the chart's `#AUDIO` entry (or legacy `#MP3` entry), or by
-looking for a supported audio file with the same base name in the chart's
-directory. If a chart references an audio file, that reference must resolve to
-a supported audio file. MP4 containers are supported when they contain an
-audio stream. If a referenced file exists but has an unsupported extension, the
-report identifies that file type separately from a missing file.
+### Extract Low-confidence GAP results
+
+`extract_low_gap_confidence_directories.py` finds report entries whose GAP
+result has `Confidence: Low`. It accepts either the main analysis report or
+the companion review report, and writes one unique full song directory path per
+line. For the main report, it takes the directory from the chart path; for
+review entries without a chart path, it uses the audio path. BPM confidence
+does not affect selection.
+
+```sh
+poetry run python karaoke_txt_song_timing_analysis/extract_low_gap_confidence_directories.py \
+  --report "~/Music/gap_report.txt" \
+  --output "~/Music/low-gap-confidence.txt"
+```
+
+Pass the output file to `--source` to analyze those directories again. Existing
+output files are preserved unless `--overwrite` is supplied.
 
 ## Usage
 
@@ -270,7 +299,9 @@ chart edits for small adjustments, making it easier to see which song files
 were meaningfully changed. To write smaller changes, add
 `--allow-small-updates` alongside `--write-gap` and/or `--write-bpm`.
 
-BPM analysis is optional (`--bpm`) and samples selected parts of each song.
+BPM analysis is optional (`--bpm`) and checks the full song in consecutive
+45-second sections. Each section must pass the same context and match-quality
+checks used for GAP estimates before it can contribute to the BPM trend.
 Check BPM suggestions and their separate BPM confidence in the main report;
 the companion `_review` report is focused on failed analyses, GAP corrections,
 GAP checks triggered by large corrections, and timing-drift warnings. A BPM
@@ -338,7 +369,7 @@ chart's `#GAP` write attempt.
 | `--audio-opening-seconds` | `60` | Fixed audio opening window when specified; if omitted, starts at 60 seconds and may extend to cover the first three informative lyrics plus 30 seconds. |
 | `--chart-opening-seconds` | `60` | Fixed chart opening window when specified; if omitted, starts at 60 seconds and may extend to cover the first three informative lyrics. |
 | `--max-correction-ms` | `15000` | Maximum correction allowed for a GAP suggestion. |
-| `--bpm` | Off | Enable BPM analysis using sampled song sections. |
+| `--bpm` | Off | Enable BPM analysis across the full song in consecutive 45-second sections. |
 | `--write-gap` | Off | Update charts when a GAP suggestion is eligible; implied by `--write-bpm`. |
 | `--write-bpm` | Off | Update eligible BPM suggestions; requires `--bpm`, also enables GAP writing, and reanalyzes after a BPM update. |
 | `--allow-small-updates` | Off | Allow GAP and BPM writes below their normal size thresholds; other write safeguards still apply. |
@@ -358,7 +389,7 @@ not source-list lines or song directories. A directory with multiple duet
 charts contributes multiple jobs to the total.
 
 If a CUDA analysis encounters a CUDA/GPU error, including WhisperX's
-batch-size memory error or during later BPM sample transcription, its song
+batch-size memory error or during full-song BPM section transcription, its song
 waits for the CPU worker slot and is retried there with `int8`. It does not
 start an additional CPU analysis while that slot is occupied. `--device both`
 may or may not be faster: CPU, memory, or disk contention can offset the
@@ -469,9 +500,10 @@ localized outlier.
 - Charts without a valid BPM, GAP, lyric timings, or matching audio cannot
   produce a GAP suggestion. The report records the reason.
 - BPM verification is disabled by default. Enable it with `--bpm`; it
-  samples selected sections rather than transcribing the entire song. Its
-  beginning sample reuses the opening GAP matches, while middle/end samples use
-  separately selected lyric sections. Without `--bpm`, opening matches are
+  checks consecutive sections across the full song. The opening sample reuses
+  the opening GAP matches, and every later 45-second section is transcribed.
+  Each section uses the GAP match-quality checks before entering the BPM fit.
+  Without `--bpm`, opening matches are
   still checked for a possible timing-drift warning, but no BPM estimate or
   suggested `#BPM` is produced. BPM confidence in the report reflects the BPM
   samples themselves; Low or unassessed GAP confidence is shown separately as

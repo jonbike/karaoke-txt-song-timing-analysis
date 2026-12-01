@@ -121,6 +121,7 @@ GAP_RECHECK_TRIGGER_MS = 3000.0
 MAX_GAP_RECHECK_GAP_DIFFERENCE_MS = 300.0
 MIN_BPM_STRONG_SAMPLE_MATCHES = 40
 MAX_BPM_STRONG_SAMPLE_SPREAD_MS = 200.0
+BPM_AUDIO_SECTION_SECONDS = 45.0
 
 
 @dataclass
@@ -987,11 +988,25 @@ def estimate_bpm_from_samples(
             f"30s. {sample_summary}"
         )
     elif len(estimation_samples) == 2:
-        confidence = "Low"
-        reason = (
-            f"Only 2 reliable samples over {span:.1f}s; at least 3 are needed "
-            f"for a stronger confidence assessment. {sample_summary}"
-        )
+        if all(
+            sample.match_count >= 4 and sample.spread_ms <= 700
+            for sample in estimation_samples
+        ):
+            confidence = "Medium"
+            reason = (
+                f"Only 2 reliable samples were available across the full-song "
+                f"analysis, spanning {span:.1f}s. Both have at least 4 matches "
+                "and offset MAD no greater than 700 ms. Two samples define a "
+                f"trend but cannot independently confirm it. {sample_summary}"
+            )
+        else:
+            confidence = "Low"
+            reason = (
+                f"Only 2 reliable samples were available over {span:.1f}s, and "
+                "one or both do not meet the two-sample Medium-confidence "
+                f"criteria of at least 4 matches and offset MAD no greater "
+                f"than 700 ms. {sample_summary}"
+            )
     elif (
         len(estimation_samples) >= 3
         and all(sample.match_count >= 4 for sample in estimation_samples)
@@ -1496,6 +1511,182 @@ def summarize_bpm_sample(label: str, matches: list[Match]) -> BpmSample | None:
     )
 
 
+def evaluate_bpm_section(
+    label: str,
+    matches: list[Match],
+    threshold: float,
+    max_correction_ms: float,
+) -> tuple[BpmSample | None, str]:
+    """Apply GAP's weighted evidence rules before using a section for BPM."""
+    if not matches:
+        return None, "No ordered lyric matches were found."
+
+    weights = gap_match_context_weights(matches)
+    offsets = [match.gap_ms for match in matches]
+    section_offset = weighted_median(offsets, weights)
+    suggested, _correction, confidence, reason = evaluate_matches(
+        matches,
+        old_gap_ms=section_offset,
+        threshold=threshold,
+        max_correction_ms=max_correction_ms,
+    )
+    if suggested is None or confidence not in {"High", "Medium"}:
+        return None, (
+            "Excluded from BPM estimation by the normal GAP match-quality "
+            f"checks (confidence {confidence}): {reason}"
+        )
+
+    spread = weighted_median(
+        [abs(offset - suggested) for offset in offsets],
+        weights,
+    )
+    chart_time = weighted_median(
+        [match.chart.seconds for match in matches],
+        weights,
+    )
+    return (
+        BpmSample(
+            label=label,
+            chart_time_seconds=chart_time,
+            offset_ms=suggested,
+            match_count=len(matches),
+            spread_ms=spread,
+        ),
+        f"Included in BPM estimation (GAP match-quality confidence {confidence}; {reason}).",
+    )
+
+
+def select_full_song_bpm_windows(
+    audio_duration: float,
+    opening_seconds: float,
+    section_seconds: float = BPM_AUDIO_SECTION_SECONDS,
+) -> list[tuple[str, float, float]]:
+    """Divide the audio after the already-transcribed opening into sections."""
+    if audio_duration <= 0 or section_seconds <= 0:
+        return []
+
+    start = min(max(0.0, opening_seconds), audio_duration)
+    windows = []
+    section_number = 1
+    while start < audio_duration:
+        duration = min(section_seconds, audio_duration - start)
+        if duration < min(3.0, section_seconds * 0.6):
+            break
+        end = start + duration
+        label = f"BPM {section_number:02d} ({start:.0f}-{end:.0f}s)"
+        windows.append((label, start, duration))
+        section_number += 1
+        start = end
+    return windows
+
+
+def collect_full_song_bpm_samples(
+    *,
+    chart_words: list[ChartWord],
+    gap_ms: float,
+    audio_duration: float,
+    opening_seconds: float,
+    audio_path: Path,
+    detected_language: str | None,
+    args: argparse.Namespace,
+    model: Any,
+) -> tuple[list[BpmSample], list[BpmSampleDiagnostic], list[str]]:
+    """Transcribe and quality-check consecutive BPM sections across the song."""
+    windows = select_full_song_bpm_windows(audio_duration, opening_seconds)
+    if not windows:
+        return [], [], [
+            "No full-song BPM sections were available after the opening window."
+        ]
+
+    transcribed_windows: dict[str, list[AudioWord]] = {}
+    sample_transcriptions: dict[str, str] = {}
+    notes = [
+        f"BPM analysis covers the full {audio_duration:.1f}s track in "
+        f"{len(windows)} additional sections of up to "
+        f"{BPM_AUDIO_SECTION_SECONDS:.0f}s."
+    ]
+    try:
+        print("    WhisperX processing full-song BPM sections", flush=True)
+        (
+            _,
+            _,
+            _,
+            _,
+            transcribed_windows,
+            sample_transcriptions,
+            _,
+        ) = transcribe_audio_windows(
+            audio_path=audio_path,
+            model_name=args.model,
+            language=detected_language,
+            device=args.device,
+            compute_type=args.compute_type,
+            batch_size=args.batch_size,
+            opening_seconds=0,
+            extra_windows=windows,
+            model=model,
+        )
+    except Exception as exc:
+        notes.append(
+            "Full-song BPM section transcription failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        if args.debug:
+            notes.append(traceback.format_exc())
+
+    samples: list[BpmSample] = []
+    diagnostics: list[BpmSampleDiagnostic] = []
+    gap_seconds = gap_ms / 1000.0
+    for label, requested_start, requested_duration in windows:
+        requested_end = requested_start + requested_duration
+        # Allow for tempo drift while keeping each alignment near the section
+        # it represents. The bound covers a 15% tempo difference, which is
+        # already the BPM estimator's maximum non-Low-confidence change.
+        drift_tolerance = min(60.0, max(5.0, requested_end * 0.15))
+        chart_window_start = requested_start - gap_seconds - drift_tolerance
+        chart_window_end = requested_end - gap_seconds + drift_tolerance
+        chart_sample_words = [
+            word for word in chart_words
+            if chart_window_start <= word.seconds <= chart_window_end
+        ]
+        sample_audio = transcribed_windows.get(label, [])
+        sample_matches = local_alignment(
+            chart_sample_words,
+            prepare_audio_words_for_matching(
+                sample_audio,
+                chart_sample_words,
+                detected_language,
+            ),
+            threshold=args.match_threshold,
+        )
+        sample, sample_note = evaluate_bpm_section(
+            label,
+            sample_matches,
+            threshold=args.match_threshold,
+            max_correction_ms=args.max_correction_ms,
+        )
+        if sample is not None:
+            samples.append(sample)
+        elif not sample_audio:
+            sample_note = "No aligned audio word timestamps were returned."
+        notes.append(f"{label}: {sample_note}")
+
+        diagnostics.append(
+            BpmSampleDiagnostic(
+                label=label,
+                audio_start=requested_start,
+                audio_end=requested_end,
+                chart_words=chart_sample_words,
+                transcription=sample_transcriptions.get(label, ""),
+                aligned_words=sample_audio,
+                matches=sample_matches,
+                note=sample_note,
+            )
+        )
+
+    return samples, diagnostics, notes
+
+
 def validate_gap_with_later_samples(
     samples: list[BpmSample],
     diagnostics: list[BpmSampleDiagnostic],
@@ -1617,7 +1808,7 @@ def validate_gap_with_later_samples(
     return later_gap, status, evaluations
 
 
-def select_bpm_sample_windows(
+def select_gap_recheck_windows(
     chart_words: list[ChartWord],
     corrected_gap_ms: float,
     audio_duration: float,
@@ -1625,7 +1816,7 @@ def select_bpm_sample_windows(
     sample_window_seconds: float = 45.0,
     max_target_distance: float = 10.0,
 ) -> tuple[list[tuple[str, float, float]], list[str]]:
-    """Select non-overlapping audio windows centered on lyric clusters."""
+    """Select the targeted middle/end windows used by a GAP retry."""
     if len(chart_words) < 3:
         return [], ["Skipped later samples: fewer than 3 chart lyric words."]
 
@@ -1725,8 +1916,8 @@ def collect_later_timing_samples(
     args: argparse.Namespace,
     model: Any,
 ) -> tuple[list[BpmSample], list[BpmSampleDiagnostic], list[str]]:
-    """Transcribe and align the existing BPM middle/end sample windows."""
-    windows, notes = select_bpm_sample_windows(
+    """Transcribe and align the targeted windows used to recheck a large GAP."""
+    windows, notes = select_gap_recheck_windows(
         chart_words=chart_words,
         corrected_gap_ms=gap_ms,
         audio_duration=audio_duration,
@@ -1738,7 +1929,7 @@ def collect_later_timing_samples(
     transcribed_windows: dict[str, list[AudioWord]] = {}
     sample_transcriptions: dict[str, str] = {}
     try:
-        print("    WhisperX processing later timing samples", flush=True)
+        print("    WhisperX processing middle/end GAP recheck samples", flush=True)
         (
             _,
             _,
@@ -1760,7 +1951,7 @@ def collect_later_timing_samples(
         )
     except Exception as exc:
         notes.append(
-            "Later timing sample transcription failed: "
+            "Later GAP recheck sample transcription failed: "
             f"{type(exc).__name__}: {exc}"
         )
         if args.debug:
@@ -2173,25 +2364,19 @@ def _analyze_chart_with_audio(
         analysis.bpm_sample_notes.append(
             "GAP confidence is Low; BPM samples will still be attempted. "
             + (
-                "Using the diagnostic estimated GAP for sample placement."
+                "Using the diagnostic estimated GAP to locate section lyrics."
                 if suggested is not None
-                else "Using the chart's current #GAP for sample placement."
+                else "Using the chart's current #GAP to locate section lyrics."
             )
         )
     elif args.bpm and confidence == "Not assessed":
         analysis.bpm_sample_notes.append(
             "GAP confidence was not assessed; using the chart's current #GAP "
-            "for sample placement."
+            "to locate section lyrics."
         )
 
-    if args.bpm and not opening_audio_words:
-        analysis.bpm_sample_notes.append(
-            f"No aligned opening audio word timestamps were returned "
-            f"(language: {detected_language}); no Beginning BPM sample is available."
-        )
-
-    # Reuse BPM's later windows and alignments. When a large GAP correction is
-    # found without --bpm, separate the full track only for this cross-check.
+    # GAP retry keeps its targeted middle/end windows. BPM uses a separate
+    # full-song pass below, divided into consecutive 45-second sections.
     later_samples: list[BpmSample] = []
     later_diagnostics: list[BpmSampleDiagnostic] = []
     selection_notes: list[str] = []
@@ -2224,7 +2409,7 @@ def _analyze_chart_with_audio(
                 full_track_preparation_error += "\n" + traceback.format_exc()
 
     later_sample_error = full_track_preparation_error
-    if not full_track_preparation_error:
+    if large_opening_correction and not full_track_preparation_error:
         analysis.audio_duration = later_audio_duration
         try:
             later_samples, later_diagnostics, selection_notes = collect_later_timing_samples(
@@ -2248,32 +2433,48 @@ def _analyze_chart_with_audio(
         full_vocals_temporary.cleanup()
 
     if args.bpm:
-        # Reuse the opening GAP matches as the Beginning BPM sample.
-        beginning_sample = summarize_bpm_sample("Beginning", matches)
+        opening_sample, opening_sample_note = evaluate_bpm_section(
+            "Opening",
+            matches,
+            threshold=args.match_threshold,
+            max_correction_ms=args.max_correction_ms,
+        )
         bpm_samples: list[BpmSample] = []
-        if beginning_sample:
-            bpm_samples.append(beginning_sample)
+        if opening_sample:
+            bpm_samples.append(opening_sample)
+        elif not matches:
+            opening_sample_note = "No ordered opening lyric matches were found."
+        analysis.bpm_sample_notes.append(
+            f"Opening (0-{min(duration, audio_opening_seconds):.0f}s): "
+            f"{opening_sample_note}"
+        )
         analysis.bpm_sample_diagnostics.append(
             BpmSampleDiagnostic(
-                label="Beginning",
+                label="Opening",
                 audio_start=0.0,
                 audio_end=min(duration, audio_opening_seconds),
                 chart_words=opening_chart_words,
                 transcription=opening_transcriptions.get("opening", ""),
                 aligned_words=opening_audio_words,
                 matches=matches,
-                note=(
-                    ""
-                    if beginning_sample
-                    else "Fewer than 3 matched words; excluded from BPM estimation."
-                ),
+                note=opening_sample_note,
             )
         )
-        bpm_samples.extend(later_samples)
-        analysis.bpm_sample_notes.extend(selection_notes)
-        if later_sample_error:
-            analysis.bpm_sample_notes.append(later_sample_error)
-        analysis.bpm_sample_diagnostics.extend(later_diagnostics)
+        full_song_samples, full_song_diagnostics, full_song_notes = (
+            collect_full_song_bpm_samples(
+                chart_words=chart_words,
+                gap_ms=gap_for_sampling,
+                audio_duration=duration,
+                opening_seconds=audio_opening_seconds,
+                audio_path=transcription_audio_path,
+                detected_language=detected_language,
+                args=args,
+                model=transcription_model,
+            )
+        )
+        bpm_samples.extend(full_song_samples)
+        analysis.bpm_sample_notes.extend(full_song_notes)
+        analysis.bpm_sample_diagnostics.extend(full_song_diagnostics)
         analysis.bpm_samples = bpm_samples
         (
             analysis.suggested_bpm,
@@ -3527,7 +3728,10 @@ def format_report(
                 if getattr(args, "allow_small_updates", False)
                 else ""
             ),
-            "BPM verification can sample later sections without transcribing the full song.",
+            (
+                "BPM verification analyzes the full song in consecutive "
+                f"{BPM_AUDIO_SECTION_SECONDS:.0f}-second sections."
+            ),
             "",
         ])
 
@@ -3758,7 +3962,8 @@ def format_report(
                 lines.append("Sample | Chart time | Median offset | Matches | Offset MAD")
                 for sample in result.bpm_samples:
                     lines.append(
-                        f"{sample.label:10} | {sample.chart_time_seconds:8.2f}s | "
+                        f"{sample.label:24} | "
+                        f"{sample.chart_time_seconds:8.2f}s | "
                         f"{sample.offset_ms:+8.0f} ms | {sample.match_count:7d} | "
                         f"{sample.spread_ms:8.0f} ms"
                     )
@@ -3772,15 +3977,11 @@ def format_report(
             later_sample_diagnostics = [
                 diagnostic
                 for diagnostic in result.bpm_sample_diagnostics
-                if diagnostic.label != "Beginning"
+                if diagnostic.label != "Opening"
             ]
             if later_sample_diagnostics:
                 lines.extend([
-                    (
-                        "Beginning BPM sample reuses the opening GAP transcription "
-                        "and matches shown below."
-                    ),
-                    "Later BPM sample transcription and matching details:",
+                    "Full-song BPM section transcription and matching details:",
                 ])
                 for diagnostic in later_sample_diagnostics:
                     lines.extend([
@@ -4015,8 +4216,9 @@ def main() -> int:
     """Parse command-line options, analyze charts, and write reports."""
     parser = argparse.ArgumentParser(
         description=(
-            "Estimate UltraStar #GAP values and verify #BPM using sampled "
-            "chart lyrics and WhisperX word timestamps. Source files are read only "
+            "Estimate UltraStar #GAP values and verify #BPM across the full song "
+            "by comparing chart lyrics with WhisperX word timestamps. "
+            "Source files are read only "
             "unless a chart-writing option is enabled."
         )
     )
@@ -4108,7 +4310,7 @@ def main() -> int:
     parser.add_argument(
         "--bpm",
         action="store_true",
-        help="Enable BPM analysis (disabled by default).",
+        help="Enable full-song BPM analysis (disabled by default).",
     )
     parser.add_argument(
         "--write-gap",

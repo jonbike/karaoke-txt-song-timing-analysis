@@ -579,10 +579,10 @@ class CpuFallbackTests(unittest.TestCase):
         self.assertEqual(analyze.call_args_list[1].args[1].device, "cpu")
         self.assertEqual(analyze.call_args_list[1].args[1].compute_type, "int8")
 
-    def test_retries_cuda_oom_reported_by_bpm_sample_on_cpu(self) -> None:
+    def test_retries_cuda_oom_reported_by_full_song_bpm_on_cpu(self) -> None:
         gpu_result = self.make_result("Analysis complete", "GAP estimated.")
         gpu_result.bpm_sample_notes.append(
-            "Later BPM sample transcription failed: "
+            "Full-song BPM section transcription failed: "
             "OutOfMemoryError: CUDA out of memory."
         )
         cpu_result = self.make_result("Analysis complete", "GAP estimated.")

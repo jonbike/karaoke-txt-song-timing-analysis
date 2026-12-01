@@ -2,6 +2,15 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.8
+
+- Analyze BPM across the full song in consecutive 45-second sections, using
+  GAP's context-weighted match-quality checks to qualify each section.
+- Allow two qualifying sections to produce a Medium-confidence BPM estimate
+  when the song ends before a third sample is available.
+- Add a helper script to list song directories with Low GAP confidence from
+  an analysis or review report.
+
 ## 0.3.7
 
 - Require reliable later GAP samples before writing a large correction; keep

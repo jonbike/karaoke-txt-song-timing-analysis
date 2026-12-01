@@ -110,9 +110,9 @@ outcomes clear.
    first audio stream and choose `.mp2` for MP2 streams so the temporary file
    extension matches the copied codec; preserve existing suffix behavior for
    other codecs. A missing or failed codec probe must be reported rather than
-   guessed. With BPM enabled, preserve full audio for later samples. When BPM
-   is disabled but an opening correction exceeds 3000 ms, separate the full
-   track only for the GAP recheck's later samples.
+   guessed. With BPM enabled, preserve full audio for full-song BPM sections.
+   When BPM is disabled but an opening correction exceeds 3000 ms, separate
+   the full track only for the GAP recheck's later samples.
 4. Match chart lyrics and aligned audio words in order using fuzzy word
    similarity. The per-match timing offset is:
 
@@ -136,11 +136,11 @@ outcomes clear.
    Include all warned songs in the companion review report, even when they
    would not otherwise meet its GAP-correction inclusion criteria.
 5. The default match threshold is `0.55`. When the opening correction is over
-   3000 ms in magnitude, re-use the BPM middle and end windows to independently
-   calculate GAP suggestions with the normal GAP evaluator, whether or not
-   `--bpm` was requested. Require both section evaluations to be Medium or High
-   confidence, span at least 30 chart seconds, agree with each other within
-   300 ms. If the median later GAP is
+   3000 ms in magnitude, transcribe the targeted middle and end GAP-check
+   windows to independently calculate GAP suggestions with the normal GAP
+   evaluator, whether or not `--bpm` was requested. Require both section
+   evaluations to be Medium or High confidence, span at least 30 chart seconds,
+   and agree with each other within 300 ms. If the median later GAP is
    within 300 ms of the opening estimate, retain the opening estimate as the
    GAP suggestion for writing. If the median differs by more than 300 ms, use
    the median of the middle/end estimates, provided both pass the normal GAP
@@ -171,28 +171,33 @@ outcomes clear.
 ## 5. BPM verification
 
 1. BPM verification is disabled by default. The `--bpm` flag enables it.
-2. Use no more than three BPM samples:
-   - **Beginning:** reuse the opening GAP matches; do not transcribe that
-     opening again solely for BPM.
-   - **Middle and end:** select lyric clusters near the 50% and 90% points of
-     the chart lyric timeline, respectively. Use non-overlapping 45-second
-     windows within the available audio and snap to nearby lyric clusters.
-3. Transcribe and align the selected windows, then summarize each sample by
-   median chart time, median offset, match count, and offset MAD.
+2. Reuse the already-transcribed opening for the first BPM section. Divide the
+   remaining audio into consecutive, non-overlapping sections of up to 45
+   seconds and transcribe them all. This makes BPM sampling cover the full
+   track, including long quiet or sparse passages between lyric-heavy sections.
+3. Align each audio section against chart lyrics near its expected chart-time
+   range, allowing for a tempo drift of up to 15% while keeping the search
+   local to that section. Evaluate each section with the normal GAP
+   context-weighting and confidence rules. Only High or Medium quality
+   sections contribute to BPM estimation; report excluded sections and their
+   reasons. Summarize accepted sections by weighted median chart time, weighted
+   median offset, match count, and weighted offset MAD.
 4. Estimate BPM from the slope of offset versus chart time using a robust
    Theil-Sen estimator. Do not interpret a constant GAP offset as tempo drift;
    BPM is inferred from change in offset over chart time.
-5. A sample is currently considered usable for estimation when it has at least
-   three matches and offset MAD no greater than 1200 ms. Require at least two
-   usable samples spanning at least 30 seconds. When at least two usable samples
-   each have at least 40 matches and offset MAD no greater than 200 ms, estimate
-   BPM using only those strong samples; weaker samples must not pull the
-   estimate away from them. Report the samples actually used and identify any
-   weaker samples excluded from the estimate.
-6. A proposed relative BPM change above 15% is Low confidence. Two ordinary
-   usable samples cannot receive stronger than Low confidence. Two strong
-   samples as defined above, spanning at least 30 seconds, can receive High
-   confidence. With three or more samples, High confidence requires at least
+5. A sample is usable only when its section passes the normal GAP evaluation
+   with High or Medium confidence. Require at least two usable samples spanning
+   at least 30 seconds. When at least two usable samples each have at least 40
+   matches and offset MAD no greater than 200 ms, estimate BPM using only those
+   strong samples; weaker samples must not pull the estimate away from them.
+   Report the samples actually used and identify any weaker samples excluded
+   from the estimate.
+6. A proposed relative BPM change above 15% is Low confidence. Two usable
+   samples spanning at least 30 seconds can receive Medium confidence when
+   each has at least 4 matches and offset MAD no greater than 700 ms; note that
+   two samples define a trend but cannot independently confirm it. Two strong
+   samples as defined above can receive High confidence. With three or more
+   samples, High confidence requires at least
    four matches in every sample, residual MAD no greater than 500 ms, and sample
    offset MAD no greater than 700 ms. When the estimate uses three or more
    strong samples, the maximum absolute residual must also be no greater than
@@ -225,10 +230,10 @@ outcomes clear.
    Use each device's default compute type unless the user explicitly supplies
    `--compute-type`, in which case use that value on both workers.
 2. `--batch-size` accepts only `4`, `8`, `16`, `32`, or `64`; default to `4`.
-   Apply the selected batch size to opening and later-window transcription.
+   Apply the selected batch size to opening and full-song section transcription.
 3. Load the WhisperX transcription model once per song and reuse it for that
-   song's opening and optional BPM windows. Do not reload it between those
-   passes.
+   song's opening and optional full-song BPM sections. Do not reload it between
+   those passes.
 4. Keep per-song process isolation. The model and temporary resources are
    released when that song's worker process exits; do not implicitly cache the
    model across songs.

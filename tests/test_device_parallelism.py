@@ -146,7 +146,7 @@ class BothDeviceAnalysisTests(unittest.TestCase):
             self.assertEqual(worker_args.device, "cpu")
             self.assertEqual(worker_args.compute_type, expected_cpu_type)
 
-    def test_retries_completed_cuda_analysis_when_bpm_sample_ooms(self) -> None:
+    def test_retries_completed_cuda_analysis_when_full_song_bpm_ooms(self) -> None:
         chart_path = Path("/charts/song.txt")
         args = Namespace(
             compute_type_explicit=False,
@@ -164,7 +164,7 @@ class BothDeviceAnalysisTests(unittest.TestCase):
             result = self.make_analysis(path)
             if device == "cuda":
                 result.bpm_sample_notes.append(
-                    "Later BPM sample transcription failed: "
+                    "Full-song BPM section transcription failed: "
                     "OutOfMemoryError: CUDA out of memory."
                 )
             return analysis.ChartAnalysisOutput(result)
