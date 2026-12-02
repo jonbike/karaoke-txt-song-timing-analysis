@@ -10,6 +10,65 @@ song and is disabled by default. Demucs separates the vocals before
 transcription so both GAP and optional BPM analysis use the isolated vocal
 stem.
 
+## Quick start
+
+Install [Python 3.13](https://www.python.org/downloads/) (Python 3.12 is also
+supported) and
+[Poetry 2.5.1 or later](https://python-poetry.org/docs/#installation). You
+also need FFmpeg with `ffmpeg` and `ffprobe` on your `PATH`. On Ubuntu or
+Debian, install FFmpeg with `sudo apt install ffmpeg`. If you plan to use CUDA,
+make sure your PyTorch and CUDA setup is compatible; otherwise use
+`--device cpu`.
+
+Clone the repository and install its dependencies:
+
+```sh
+git clone https://github.com/jonbike/karaoke-txt-song-timing-analysis.git
+cd karaoke-txt-song-timing-analysis
+poetry env use python3.13
+poetry install
+mkdir -p "$HOME/Music/Karaoke-Reports"
+cd karaoke_txt_song_timing_analysis
+```
+
+If you use Python 3.12, replace `python3.13` with `python3.12`.
+
+Start with a read-only analysis of one song. Without `--write-gap` or
+`--write-bpm`, the tool does not modify chart files:
+
+```sh
+poetry run python karaoke_txt_song_timing_analysis.py \
+  --source "/media/myname/Karaoke/English/A-Song - Their Song" \
+  --report "$HOME/Music/Karaoke-Reports/report.txt" \
+  --language en \
+  --model medium \
+  --device cuda \
+  --match-threshold 0.55
+```
+
+The tool creates the main report and a companion report named
+`report_review.txt`. Review the suggested GAP and confidence in the main
+report. The review report highlights larger GAP corrections, failed or
+uncertain analyses, and timing-drift warnings, helping you decide which songs
+to check first.
+
+Many songs only need a GAP correction, so start with GAP and see whether that
+addresses the timing issue. If the suggestion looks right, rerun the same
+command with `--write-gap` to write an eligible correction for that song. The
+tool only writes suggestions that pass its confidence and size checks.
+
+If you also suspect the chart BPM is wrong, first run a read-only BPM analysis
+by adding `--bpm` and inspect both reports. To write an eligible BPM change,
+run with both `--bpm` and `--write-bpm`. A BPM write also enables GAP writing
+and triggers a second analysis to recalculate GAP using the updated BPM.
+
+Some songs will not have enough reliable lyric matches for a GAP or BPM
+suggestion. Use the reports to find these cases; the
+[`extract_low_gap_confidence_directories.py`](#extract-low-confidence-gap-results)
+helper can collect song directories with Low GAP confidence for closer review.
+After applying a change, play the song against the chart and check the timing
+manually.
+
 ## License
 
 Copyright (C) 2026 Jonathan Moore. This project is licensed under the GNU
@@ -75,8 +134,8 @@ original output.
 
 ## Installation
 
-Clone the repository, change into its directory, and install the project and
-its dependencies:
+From the cloned repository's root directory, install the project and its
+dependencies:
 
 ```sh
 poetry install
