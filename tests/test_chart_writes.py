@@ -356,7 +356,7 @@ class ChartWriteTests(unittest.TestCase):
                 old_gap_ms=100,
                 bpm=120,
                 status="Analysis complete",
-                suggested_bpm=120.3,
+                suggested_bpm=120.05,
                 bpm_confidence="High",
                 suggested_gap_ms=250,
                 confidence="High",
@@ -368,7 +368,7 @@ class ChartWriteTests(unittest.TestCase):
             )
 
             self.assertFalse(bpm_was_updated)
-            self.assertIn("below the 0.35% write threshold", result.bpm_write_status)
+            self.assertIn("below the 0.10% write threshold", result.bpm_write_status)
             self.assertIn("Updated #GAP", result.gap_write_status)
             self.assertEqual(
                 chart_path.read_bytes(),
@@ -407,14 +407,14 @@ class ChartWriteTests(unittest.TestCase):
                 old_gap_ms=None,
                 bpm=120,
                 status="Analyzed",
-                suggested_bpm=120.419,
+                suggested_bpm=120.119,
                 bpm_confidence="Medium",
             )
 
             status = analysis.write_bpm_update(result)
 
-            self.assertIn("proposed #BPM change is 0.349%", status)
-            self.assertIn("below the 0.35% write threshold", status)
+            self.assertIn("proposed #BPM change is 0.099%", status)
+            self.assertIn("below the 0.10% write threshold", status)
             self.assertEqual(chart_path.read_bytes(), original)
             self.assertFalse(chart_path.with_suffix(".bak").exists())
 
@@ -476,21 +476,21 @@ class ChartWriteTests(unittest.TestCase):
                 old_gap_ms=None,
                 bpm=120,
                 status="Analyzed",
-                suggested_bpm=120.3,
+                suggested_bpm=120.05,
                 bpm_confidence="High",
             )
 
             status = analysis.write_bpm_update(result, allow_small_updates=True)
 
-            self.assertIn("Updated #BPM from 120 to 120.300", status)
+            self.assertIn("Updated #BPM from 120 to 120.050", status)
             self.assertIn(
-                "below the normal 0.35% threshold; written because "
+                "below the normal 0.10% threshold; written because "
                 "--allow-small-updates was supplied",
                 status,
             )
             self.assertEqual(
                 chart_path.read_bytes(),
-                b"#TITLE:Song\n#BPM: 120.300\n",
+                b"#TITLE:Song\n#BPM: 120.050\n",
             )
             self.assertEqual(chart_path.with_suffix(".bak").read_bytes(), original)
 
@@ -515,7 +515,7 @@ class ChartWriteTests(unittest.TestCase):
             self.assertEqual(chart_path.read_bytes(), original)
             self.assertFalse(chart_path.with_suffix(".bak").exists())
 
-    def test_bpm_write_accepts_change_at_percentage_threshold(self) -> None:
+    def test_bpm_write_accepts_change_at_new_percentage_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             chart_path = Path(temporary_directory) / "song.txt"
             original = b"#TITLE:Song\n#BPM: 120\n"
@@ -526,16 +526,38 @@ class ChartWriteTests(unittest.TestCase):
                 old_gap_ms=None,
                 bpm=120,
                 status="Analyzed",
-                suggested_bpm=120.42,
+                suggested_bpm=120.12,
                 bpm_confidence="Medium",
             )
 
             status = analysis.write_bpm_update(result)
 
-            self.assertIn("Updated #BPM from 120 to 120.420", status)
+            self.assertIn("Updated #BPM from 120 to 120.120", status)
             self.assertEqual(
                 chart_path.read_bytes(),
-                b"#TITLE:Song\n#BPM: 120.420\n",
+                b"#TITLE:Song\n#BPM: 120.120\n",
+            )
+
+    def test_bpm_write_accepts_216_to_215_737_correction(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            chart_path = Path(temporary_directory) / "song.txt"
+            chart_path.write_bytes(b"#TITLE:Song\n#BPM: 216\n")
+            result = analysis.Analysis(
+                chart_path=chart_path,
+                audio_path=None,
+                old_gap_ms=None,
+                bpm=216,
+                status="Analyzed",
+                suggested_bpm=215.737,
+                bpm_confidence="High",
+            )
+
+            status = analysis.write_bpm_update(result)
+
+            self.assertIn("Updated #BPM from 216 to 215.737", status)
+            self.assertEqual(
+                chart_path.read_bytes(),
+                b"#TITLE:Song\n#BPM: 215.737\n",
             )
 
     def test_summary_report_includes_bpm_suggestion_and_write_status(self) -> None:

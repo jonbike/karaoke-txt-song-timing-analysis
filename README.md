@@ -280,7 +280,7 @@ and both tempos stay constant, that one-BPM decrease can put the chart about
 The words may therefore feel increasingly early or late even though the BPM
 values differ by only one.
 
-The default BPM write threshold is 0.35% of the current chart BPM, evaluated
+The default BPM write threshold is 0.10% of the current chart BPM, evaluated
 after rounding the suggestion to the three decimal places written to the chart.
 At 256 BPM, a one-BPM change is about 0.39%, so it passes the size threshold;
 confidence and the other write safeguards must still pass. This threshold is a
@@ -353,7 +353,7 @@ enable chart updates for a larger run.
   depends on how many songs need review and how much time you can spend.
 
 By default, the tool skips GAP changes smaller than 100 ms and BPM changes
-smaller than 0.35%. These thresholds help with large catalogues by avoiding
+smaller than 0.10%. These thresholds help with large catalogues by avoiding
 chart edits for small adjustments, making it easier to see which song files
 were meaningfully changed. To write smaller changes, add
 `--allow-small-updates` alongside `--write-gap` and/or `--write-bpm`.
@@ -464,7 +464,7 @@ Without `--write-gap` or `--write-bpm`, chart and audio files are read only.
 confidence, is finite, and differs from the current value by at least 100 ms.
 `--write-bpm` requires `--bpm` and updates only finite, positive BPM
 suggestions with Medium or High confidence, and only when the proposed change
-is at least 0.35% of the current BPM. The threshold is evaluated after rounding
+is at least 0.10% of the current BPM. The threshold is evaluated after rounding
 the suggestion to the three decimal places written to the chart; smaller
 changes remain visible in the report but are not written. Add
 `--allow-small-updates` to bypass only these GAP and BPM size thresholds. The

@@ -317,7 +317,7 @@ outcomes clear.
    changed since analysis.
 3. `--write-bpm` requires `--bpm`. It may update only a finite positive
    BPM suggestion with Medium or High BPM confidence when its rounded change
-   is at least 0.35% of the current BPM, unless `--allow-small-updates` is
+   is at least 0.10% of the current BPM, unless `--allow-small-updates` is
    supplied. Round to three decimal places before evaluating the percentage
    and writing. This option bypasses only the GAP and BPM size thresholds; it
    does not bypass confidence, value, stale-chart, or other write safeguards,

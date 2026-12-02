@@ -87,7 +87,7 @@ AUDIO_SUFFIXES = {
     ".mp4",
 }
 MIN_GAP_WRITE_CHANGE_MS = 100.0
-MIN_BPM_WRITE_CHANGE_PERCENT = 0.35
+MIN_BPM_WRITE_CHANGE_PERCENT = 0.10
 GAP_BYTES_RE = re.compile(
     rb"^(\xef\xbb\xbf)?([ \t]*#GAP:[ \t]*)"
     rb"([+-]?\d+(?:[.,]\d+)?)([ \t]*(?:\r?\n)?)$",
@@ -3105,7 +3105,8 @@ def write_chart_updates(
                 )
             ):
                 small_update_notes[field_name] = (
-                    "below the normal 0.35% threshold; written because "
+                    f"below the normal {MIN_BPM_WRITE_CHANGE_PERCENT:.2f}% "
+                    "threshold; written because "
                     "--allow-small-updates was supplied"
                 )
 

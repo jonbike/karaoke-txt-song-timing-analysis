@@ -2,6 +2,11 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.9
+
+- Lower the default BPM write threshold from 0.35% to 0.10%; the GAP write
+  threshold remains 100 ms.
+
 ## 0.3.8
 
 - Analyze BPM across the full song in consecutive 45-second sections, using
