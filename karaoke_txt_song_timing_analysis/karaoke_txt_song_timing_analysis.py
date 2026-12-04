@@ -90,6 +90,7 @@ AUDIO_SUFFIXES = {
 }
 MIN_GAP_WRITE_CHANGE_MS = 100.0
 MIN_BPM_WRITE_CHANGE_PERCENT = 0.10
+DEFAULT_REPORT_MAX_SIZE_MIB = 25.0
 GAP_BYTES_RE = re.compile(
     rb"^(\xef\xbb\xbf)?([ \t]*#GAP:[ \t]*)"
     rb"([+-]?\d+(?:[.,]\d+)?)([ \t]*(?:\r?\n)?)$",
@@ -238,6 +239,7 @@ class Analysis:
     bpm_samples: list[BpmSample] | None = None
     suggested_bpm: float | None = None
     bpm_correction: float | None = None
+    bpm_verification_baseline: float | None = None
     bpm_confidence: str = "Not assessed"
     bpm_reason: str = ""
     bpm_write_block_reason: str = ""
@@ -2726,7 +2728,7 @@ def _analyze_chart_with_audio(
                 analysis.confidence,
             )
         )
-        if not args.write_gap:
+        if not getattr(args, "write_gap", False):
             console_progress(
                 f"#GAP write not requested for {chart_path.name}; "
                 "chart remains unchanged."
@@ -3085,11 +3087,11 @@ def _analyze_chart_with_audio(
             analysis.confidence,
         )
     )
-    if not args.write_gap:
+    if not getattr(args, "write_gap", False):
         console_progress(
             f"#GAP write not requested for {chart_path.name}; chart remains unchanged."
         )
-    if args.bpm and not args.write_bpm:
+    if args.bpm and not getattr(args, "write_bpm", False):
         console_progress(
             f"#BPM write not requested for {chart_path.name}; chart remains unchanged."
         )
@@ -3484,6 +3486,7 @@ def write_chart_updates(
     write_bpm: bool,
     preserved_backup: bytes | None = None,
     allow_small_updates: bool = False,
+    bypass_size_thresholds: bool = False,
 ) -> tuple[str, str]:
     """Back up a chart once and atomically write eligible GAP/BPM suggestions."""
     gap_status = ""
@@ -3607,13 +3610,21 @@ def write_chart_updates(
             if change == 0:
                 gap_status = f"No update needed: {field_name} is already {new_value_text}."
                 continue
-            if not allow_small_updates and change < MIN_GAP_WRITE_CHANGE_MS:
+            if (
+                not bypass_size_thresholds
+                and not allow_small_updates
+                and change < MIN_GAP_WRITE_CHANGE_MS
+            ):
                 gap_status = (
                     f"Skipped: proposed #GAP change is {change:.1f} ms, below "
                     f"the {MIN_GAP_WRITE_CHANGE_MS:.0f} ms write threshold."
                 )
                 continue
-            if allow_small_updates and change < MIN_GAP_WRITE_CHANGE_MS:
+            if (
+                not bypass_size_thresholds
+                and allow_small_updates
+                and change < MIN_GAP_WRITE_CHANGE_MS
+            ):
                 small_update_notes[field_name] = (
                     "below the normal 100 ms threshold; written because "
                     "--allow-small-updates was supplied"
@@ -3623,7 +3634,7 @@ def write_chart_updates(
             continue
         elif field_name == "#BPM":
             change_percent = abs(new_value - current_value) / current_value * 100
-            if not allow_small_updates and (
+            if not bypass_size_thresholds and not allow_small_updates and (
                 change_percent < MIN_BPM_WRITE_CHANGE_PERCENT
                 and not math.isclose(
                     change_percent,
@@ -3638,7 +3649,8 @@ def write_chart_updates(
                 )
                 continue
             if (
-                allow_small_updates
+                not bypass_size_thresholds
+                and allow_small_updates
                 and change_percent < MIN_BPM_WRITE_CHANGE_PERCENT
                 and not math.isclose(
                     change_percent,
@@ -3845,11 +3857,64 @@ def write_bpm_update(result: Analysis, allow_small_updates: bool = False) -> str
     return status
 
 
+def restore_chart_from_backup_bytes(
+    chart_path: Path,
+    expected_current: bytes,
+    original_contents: bytes,
+) -> str:
+    """Atomically restore exact original chart bytes if it is unchanged."""
+    if chart_path.is_symlink():
+        return "Rollback failed: refusing to replace a symbolic-link chart."
+    try:
+        if chart_path.read_bytes() != expected_current:
+            return (
+                "Rollback failed: chart contents changed during BPM validation; "
+                "leaving the chart untouched."
+            )
+        file_mode = stat.S_IMODE(chart_path.stat().st_mode)
+    except OSError as exc:
+        return f"Rollback failed: could not verify current chart: {exc}"
+
+    temporary_path: Path | None = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{chart_path.name}.",
+            suffix=".tmp",
+            dir=chart_path.parent,
+        )
+        temporary_path = Path(temporary_name)
+        with os.fdopen(descriptor, "wb") as temporary_file:
+            temporary_file.write(original_contents)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.chmod(temporary_path, file_mode)
+        if chart_path.read_bytes() != expected_current:
+            return (
+                "Rollback failed: chart contents changed during BPM validation; "
+                "leaving the chart untouched."
+            )
+        os.replace(temporary_path, chart_path)
+        temporary_path = None
+    except OSError as exc:
+        return f"Rollback failed: could not restore original chart bytes: {exc}"
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return (
+        "Restored #BPM by restoring the exact original chart contents; "
+        f"backup: {chart_path.with_suffix('.bak')}"
+    )
+
+
 def reanalyze_after_bpm_update(
     first_pass: Analysis,
     args: argparse.Namespace,
 ) -> Analysis:
-    """Recalculate GAP and verify BPM after a successful BPM chart update."""
+    """Validate a provisional BPM update before recalculating and writing GAP."""
     chart_path = first_pass.chart_path
     console_progress(
         f"#BPM was updated; starting the second pass to recalculate GAP and "
@@ -3866,6 +3931,10 @@ def reanalyze_after_bpm_update(
         )
     else:
         backup_error = ""
+    try:
+        provisional_chart_contents = chart_path.read_bytes()
+    except OSError:
+        provisional_chart_contents = None
 
     reanalysis_args = argparse.Namespace(**vars(args))
     if reanalysis_args.device == "both":
@@ -3888,7 +3957,229 @@ def reanalyze_after_bpm_update(
         if args.debug:
             result.reason += "\n" + traceback.format_exc()
 
+    original_bpm = (
+        first_pass.original_bpm
+        if first_pass.original_bpm is not None
+        else first_pass.bpm
+    )
+    bpm_validation_passed = (
+        result.status != "Analysis failed"
+        and result.bpm_confidence in {"High", "Medium"}
+        and result.suggested_bpm is not None
+        and math.isfinite(result.suggested_bpm)
+        and result.suggested_bpm > 0
+    )
+
+    if not bpm_validation_passed:
+        if result.status == "Analysis failed":
+            validation_failure = "the post-update analysis failed"
+        elif result.bpm_confidence not in {"High", "Medium"}:
+            validation_failure = (
+                f"post-update BPM confidence was {result.bpm_confidence}"
+            )
+        else:
+            validation_failure = (
+                "the post-update analysis produced no reliable BPM estimate"
+            )
+
+        console_progress(
+            f"Post-BPM validation rejected the provisional BPM for "
+            f"{chart_path.name}: {validation_failure}; restoring the original "
+            "#BPM before recalculating GAP."
+        )
+
+        provisional_bpm = (
+            first_pass.current_bpm
+            if first_pass.current_bpm is not None
+            else first_pass.suggested_bpm
+        )
+        rollback_status = ""
+        if original_bpm is not None and provisional_bpm is not None:
+            if preserved_backup is not None and provisional_chart_contents is not None:
+                rollback_status = restore_chart_from_backup_bytes(
+                    chart_path,
+                    provisional_chart_contents,
+                    preserved_backup,
+                )
+            else:
+                rollback_result = Analysis(
+                    chart_path=chart_path,
+                    audio_path=first_pass.audio_path,
+                    old_gap_ms=(
+                        first_pass.current_gap_ms
+                        if first_pass.current_gap_ms is not None
+                        else first_pass.old_gap_ms
+                    ),
+                    bpm=provisional_bpm,
+                    status="Analysis complete",
+                    suggested_bpm=original_bpm,
+                    bpm_confidence="High",
+                )
+                rollback_status = write_chart_updates(
+                    rollback_result,
+                    write_gap=False,
+                    write_bpm=True,
+                    preserved_backup=preserved_backup,
+                    bypass_size_thresholds=True,
+                )[1]
+
+        rollback_succeeded = rollback_status.startswith(
+            ("Restored #BPM ", "Updated #BPM ")
+        )
+        if not rollback_succeeded:
+            result.bpm_write_status = (
+                "First-pass BPM update remains in the chart because rollback "
+                f"failed after {validation_failure}: "
+                f"{rollback_status or 'original or provisional BPM was unavailable.'}"
+            )
+            result.original_gap_ms = (
+                first_pass.original_gap_ms
+                if first_pass.original_gap_ms is not None
+                else first_pass.old_gap_ms
+            )
+            result.current_gap_ms = first_pass.current_gap_ms
+            result.original_bpm = original_bpm
+            result.current_bpm = provisional_bpm
+            result.bpm_verification_baseline = provisional_bpm
+            result.gap_write_status = (
+                "Skipped: post-update BPM validation failed and the original "
+                "#BPM could not be restored; GAP was not written."
+            )
+            result.bpm_sample_notes.append(
+                "Post-update BPM validation failed, but rollback failed; the "
+                "provisional BPM remains in the chart and GAP was withheld."
+            )
+            console_progress(
+                f"#BPM rollback failed for {chart_path.name}; GAP write withheld. "
+                f"{rollback_status or 'Original BPM unavailable.'}"
+            )
+            console_write_decision(
+                "#GAP",
+                result,
+                result.gap_write_status,
+                getattr(args, "allow_small_updates", False),
+            )
+            console_write_decision(
+                "#BPM",
+                result,
+                result.bpm_write_status,
+                getattr(args, "allow_small_updates", False),
+            )
+            return result
+
+        rollback_note = (
+            f"Post-update BPM validation was {result.bpm_confidence}; the "
+            f"provisional #BPM {provisional_bpm:.3f} was rolled back to the "
+            f"original #BPM {original_bpm:.3f}. GAP is recalculated against "
+            "the restored chart."
+        )
+        console_progress(
+            f"#BPM rollback complete for {chart_path.name}: restored "
+            f"{original_bpm:.3f}; recalculating GAP with the original tempo."
+        )
+
+        gap_args = argparse.Namespace(**vars(reanalysis_args))
+        gap_args.bpm = False
+        gap_args.write_bpm = False
+        gap_args.write_gap = getattr(args, "write_gap", False)
+        try:
+            restored_result = analyze_chart_with_cpu_fallback(
+                chart_path,
+                gap_args,
+            )
+        except Exception as exc:
+            restored_result = Analysis(
+                chart_path=chart_path,
+                audio_path=first_pass.audio_path,
+                old_gap_ms=None,
+                bpm=original_bpm,
+                status="Analysis failed",
+                reason=(
+                    "GAP recalculation after BPM rollback failed: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            )
+            if args.debug:
+                restored_result.reason += "\n" + traceback.format_exc()
+
+        restored_result.bpm = (
+            restored_result.bpm
+            if restored_result.bpm is not None
+            else original_bpm
+        )
+        restored_result.original_gap_ms = (
+            first_pass.original_gap_ms
+            if first_pass.original_gap_ms is not None
+            else first_pass.old_gap_ms
+        )
+        restored_result.current_gap_ms = restored_result.old_gap_ms
+        restored_result.original_bpm = original_bpm
+        restored_result.current_bpm = restored_result.bpm
+        restored_result.suggested_bpm = result.suggested_bpm
+        restored_result.bpm_correction = result.bpm_correction
+        restored_result.bpm_verification_baseline = provisional_bpm
+        restored_result.bpm_confidence = result.bpm_confidence
+        restored_result.bpm_reason = (
+            f"{result.bpm_reason} {rollback_note}"
+        ).strip()
+        restored_result.bpm_write_block_reason = result.bpm_write_block_reason
+        restored_result.bpm_samples = result.bpm_samples
+        restored_result.bpm_sample_diagnostics = result.bpm_sample_diagnostics
+        restored_result.bpm_sample_notes = [
+            *result.bpm_sample_notes,
+            rollback_note,
+            "BPM verification samples were measured while the provisional BPM "
+            "was active; GAP was recalculated after restoring the original BPM.",
+        ]
+        restored_result.bpm_write_status = (
+            f"Rolled back the first-pass BPM update because "
+            f"{validation_failure}; {rollback_status}"
+        )
+
+        if restored_result.status == "Analysis failed":
+            restored_result.gap_write_status = (
+                "Skipped: #BPM was restored after post-update validation failed, "
+                "but GAP recalculation against the original BPM failed."
+            )
+        else:
+            restored_result.gap_write_status = write_gap_update(
+                restored_result,
+                preserved_backup=preserved_backup,
+                allow_small_updates=getattr(args, "allow_small_updates", False),
+            )
+        console_progress(
+            "Post-rollback GAP pass complete: "
+            + format_gap_progress_result(
+                restored_result.suggested_gap_ms,
+                restored_result.correction_ms,
+                restored_result.confidence,
+            )
+        )
+        console_write_decision(
+            "#GAP",
+            restored_result,
+            restored_result.gap_write_status,
+            getattr(args, "allow_small_updates", False),
+        )
+        console_write_decision(
+            "#BPM",
+            restored_result,
+            restored_result.bpm_write_status,
+            getattr(args, "allow_small_updates", False),
+        )
+        return restored_result
+
     result.bpm_write_status = first_pass.bpm_write_status
+    validated_bpm = (
+        f"{first_pass.current_bpm:.3f}"
+        if first_pass.current_bpm is not None
+        else "the updated value"
+    )
+    console_progress(
+        f"Post-BPM validation passed: {result.bpm_confidence} confidence; "
+        f"using #BPM {validated_bpm} for "
+        "the final GAP pass."
+    )
     result.original_gap_ms = (
         first_pass.original_gap_ms
         if first_pass.original_gap_ms is not None
@@ -3899,22 +4190,13 @@ def reanalyze_after_bpm_update(
         if result.old_gap_ms is not None
         else first_pass.current_gap_ms
     )
-    result.original_bpm = (
-        first_pass.original_bpm
-        if first_pass.original_bpm is not None
-        else first_pass.bpm
-    )
+    result.original_bpm = original_bpm
     result.current_bpm = result.bpm if result.bpm is not None else first_pass.current_bpm
     result.bpm_sample_notes.append(
         "Second analysis pass ran after the #BPM update to recalculate GAP "
         "and verify BPM; no second BPM update was attempted."
     )
-    if result.status == "Analysis failed":
-        result.gap_write_status = (
-            "Skipped: #BPM was updated, but the second analysis pass failed; "
-            "the first-pass GAP was not written."
-        )
-    elif backup_error:
+    if backup_error:
         result.gap_write_status = (
             "Skipped: #BPM was updated and GAP was recalculated, but the "
             f"original backup could not be verified. {backup_error}"
@@ -4021,7 +4303,9 @@ def format_bpm_change(
 def bpm_report_baseline_and_correction(
     result: Analysis,
 ) -> tuple[float | None, float | None]:
-    """Return BPM report values relative to the original BPM after an update."""
+    """Return report values against the BPM used for the reported estimate."""
+    if result.bpm_verification_baseline is not None:
+        return result.bpm_verification_baseline, result.bpm_correction
     baseline = result.original_bpm if result.original_bpm is not None else result.bpm
     correction = result.bpm_correction
     if result.original_bpm is not None and result.suggested_bpm is not None:
@@ -4088,8 +4372,9 @@ def format_summary_report(
             "",
             *getattr(args, "unspecified_option_lines", []),
             (
-                "Writing #BPM also enables #GAP writing; a successful BPM "
-                "update triggers a second analysis pass before GAP is written."
+                "Writing #BPM also enables #GAP writing; a BPM update is "
+                "verified before GAP is written. If verification is Low or "
+                "unavailable, the BPM update is rolled back."
                 if args.write_bpm
                 else ""
             ),
@@ -4244,6 +4529,11 @@ def format_summary_report(
                     f"BPM confidence: {result.bpm_confidence}",
                     f"BPM assessment: {result.bpm_reason or 'Not assessed'}",
                 ])
+                if result.bpm_verification_baseline is not None:
+                    lines.append(
+                        "BPM verification baseline (provisional): "
+                        f"{result.bpm_verification_baseline:.3f}"
+                    )
                 if result.bpm_write_block_reason:
                     lines.append(
                         "BPM suggestion: Diagnostic only because "
@@ -4295,8 +4585,9 @@ def format_report(
             "",
             *getattr(args, "unspecified_option_lines", []),
             (
-                "Writing #BPM also enables #GAP writing; a successful BPM "
-                "update triggers a second analysis pass before GAP is written."
+                "Writing #BPM also enables #GAP writing; a BPM update is "
+                "verified before GAP is written. If verification is Low or "
+                "unavailable, the BPM update is rolled back."
                 if args.write_bpm
                 else ""
             ),
@@ -4494,6 +4785,11 @@ def format_report(
                 f"BPM confidence: {result.bpm_confidence}",
                 f"BPM assessment: {result.bpm_reason}",
             ])
+            if result.bpm_verification_baseline is not None:
+                lines.append(
+                    "BPM verification baseline (provisional): "
+                    f"{result.bpm_verification_baseline:.3f}"
+                )
             if result.bpm_write_block_reason:
                 lines.append(
                     "BPM suggestion: Diagnostic only because "
@@ -4891,6 +5187,100 @@ def find_chart_paths(
     return sorted(charts_by_resolved_path.values())
 
 
+def report_rollover_part_path(base_path: Path, part_number: int) -> Path:
+    """Return a numbered sibling path for a report part after the first."""
+    return base_path.with_name(
+        f"{base_path.stem}.part-{part_number:03d}{base_path.suffix}"
+    )
+
+
+def existing_report_rollover_parts(base_path: Path) -> list[Path]:
+    """Find existing numbered parts belonging to a report base path."""
+    part_pattern = re.compile(
+        rf"^{re.escape(base_path.stem)}\.part-(\d{{3,}})"
+        rf"{re.escape(base_path.suffix)}$"
+    )
+    numbered_paths = []
+    if not base_path.parent.exists():
+        return []
+    try:
+        entries = base_path.parent.iterdir()
+        for path in entries:
+            match = part_pattern.fullmatch(path.name)
+            if match:
+                numbered_paths.append((int(match.group(1)), path))
+    except OSError:
+        return []
+    return [path for _, path in sorted(numbered_paths)]
+
+
+class ReportPartWriter:
+    """Write complete entries to sequential report files under a byte limit."""
+
+    def __init__(
+        self,
+        base_path: Path,
+        max_size_bytes: int,
+        header: str,
+    ) -> None:
+        if max_size_bytes <= 0:
+            raise ValueError("Report part size must be greater than zero bytes.")
+        self.base_path = base_path
+        self.max_size_bytes = max_size_bytes
+        self.header = header
+        self.paths: list[Path] = []
+        self._part_number = 0
+        self._stream: io.TextIOWrapper | None = None
+        self._current_size_bytes = 0
+        self._entries_in_part = 0
+
+    def __enter__(self) -> ReportPartWriter:
+        self._open_next_part()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback_value) -> None:
+        self.close()
+
+    def _open_next_part(self) -> None:
+        if self._stream is not None:
+            self._stream.close()
+        self._part_number += 1
+        path = (
+            self.base_path
+            if self._part_number == 1
+            else report_rollover_part_path(self.base_path, self._part_number)
+        )
+        self._stream = path.open("w", encoding="utf-8", newline="")
+        self.paths.append(path)
+        self._stream.write(self.header)
+        self._stream.flush()
+        self._current_size_bytes = len(self.header.encode("utf-8"))
+        self._entries_in_part = 0
+
+    def write_entry(self, entry: str) -> None:
+        """Write one full song entry, rotating before it if needed."""
+        if not entry:
+            return
+        if self._stream is None:
+            raise RuntimeError("ReportPartWriter must be opened before writing.")
+        entry_size_bytes = len(entry.encode("utf-8"))
+        if (
+            self._entries_in_part > 0
+            and self._current_size_bytes + entry_size_bytes > self.max_size_bytes
+        ):
+            self._open_next_part()
+        self._stream.write(entry)
+        self._stream.flush()
+        self._current_size_bytes += entry_size_bytes
+        self._entries_in_part += 1
+
+    def close(self) -> None:
+        """Close the active report file, if any."""
+        if self._stream is not None:
+            self._stream.close()
+            self._stream = None
+
+
 def main() -> int:
     """Parse command-line options, analyze charts, and write reports."""
     parser = argparse.ArgumentParser(
@@ -4919,6 +5309,15 @@ def main() -> int:
         choices=("all", "summary"),
         default="all",
         help="Report detail level: all (default) or summary.",
+    )
+    parser.add_argument(
+        "--report-max-size-mib",
+        type=float,
+        default=DEFAULT_REPORT_MAX_SIZE_MIB,
+        help=(
+            "Maximum size of each report part before rollover in MiB "
+            f"(default: {DEFAULT_REPORT_MAX_SIZE_MIB:g})."
+        ),
     )
     parser.add_argument(
         "--language",
@@ -5045,6 +5444,8 @@ def main() -> int:
 
     if args.max_correction_ms < 0:
         parser.error("--max-correction-ms cannot be negative.")
+    if not math.isfinite(args.report_max_size_mib) or args.report_max_size_mib <= 0:
+        parser.error("--report-max-size-mib must be greater than zero.")
 
     if args.write_bpm and not args.bpm:
         parser.error("--write-bpm requires --bpm.")
@@ -5074,8 +5475,19 @@ def main() -> int:
 
     # Existing reports may be overwritten, including reports inside the source
     # tree. Still refuse to overwrite an actual chart or audio file.
-    report_paths = {report_path, review_report_path}
+    rollover_paths = [
+        *existing_report_rollover_parts(report_path),
+        *existing_report_rollover_parts(review_report_path),
+    ]
+    report_paths = {report_path, review_report_path, *rollover_paths}
     for output_path in report_paths:
+        if output_path.is_symlink():
+            print(
+                f"Error: report path is a symbolic link: {output_path}; "
+                "refusing to overwrite it.",
+                file=sys.stderr,
+            )
+            return 2
         if output_path.exists() and output_path.suffix.casefold() in AUDIO_SUFFIXES:
             print(
                 f"Error: report path points to an audio file: {output_path}; "
@@ -5108,29 +5520,41 @@ def main() -> int:
         return 1
 
     try:
+        for old_part_path in rollover_paths:
+            old_part_path.unlink()
+    except OSError as exc:
+        print(f"Could not remove existing report parts: {exc}", file=sys.stderr)
+        return 2
+
+    try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        with (
-            report_path.open("w", encoding="utf-8") as report_file,
-            review_report_path.open("w", encoding="utf-8") as review_report_file,
-        ):
-            report_file.write(format_report([], args))
-            review_report_file.write(
-                "Songs with recommended GAP corrections of at least 1,000 ms, "
-                "unresolved opening timing-drift warnings, or unresolved large "
-                "GAP rechecks\n\n"
-            )
+        report_max_size_bytes = max(
+            1,
+            int(args.report_max_size_mib * 1024 * 1024),
+        )
+        report_writer = ReportPartWriter(
+            report_path,
+            report_max_size_bytes,
+            format_report([], args),
+        )
+        review_report_writer = ReportPartWriter(
+            review_report_path,
+            report_max_size_bytes,
+            "Songs with recommended GAP corrections of at least 1,000 ms, "
+            "unresolved opening timing-drift warnings, or unresolved large "
+            "GAP rechecks\n\n",
+        )
+        with report_writer as report_output, review_report_writer as review_output:
             song_durations: list[float] = []
 
             def append_result(result: Analysis) -> None:
                 """Append a completed chart to both reports and flush them."""
-                report_file.write(
+                report_output.write_entry(
                     format_report([result], args, include_header=False)
                 )
-                review_report_file.write(
+                review_output.write_entry(
                     format_review_report_entry(result, bpm_enabled=args.bpm)
                 )
-                report_file.flush()
-                review_report_file.flush()
 
             if args.device == "both":
                 both_started_at = time.monotonic()
@@ -5226,7 +5650,11 @@ def main() -> int:
 
     print()
     print(f"Report written to: {report_path}")
+    for part_path in report_writer.paths[1:]:
+        print(f"Additional report part: {part_path}")
     print(f"Review report written to: {review_report_path}")
+    for part_path in review_report_writer.paths[1:]:
+        print(f"Additional review report part: {part_path}")
     if args.write_gap or args.write_bpm:
         print(
             "Audio files were not modified; eligible chart #GAP and/or #BPM "

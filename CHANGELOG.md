@@ -2,6 +2,13 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.11
+
+- Keep a BPM update provisional until the post-update analysis verifies it;
+  restore the original BPM and recalculate GAP when validation is Low or fails.
+- Roll over large reports at complete song boundaries, with a configurable
+  25 MiB default limit, and teach report helpers to read all parts.
+
 ## 0.3.10
 
 - Add a full-song GAP fallback for unresolved opening and large-correction

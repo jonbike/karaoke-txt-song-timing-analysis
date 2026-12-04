@@ -225,8 +225,42 @@ def make_gap_bpm():
     add_arrow(axis, (.922, .59), (.865, .545), TEAL, radius=-.05)
     add_tag(axis, .60, .575, "NO", ORANGE)
     add_tag(axis, .89, .575, "YES", TEAL)
-    add_box(axis, .755, .35, .22, .075, "Use eligible GAP from pass 2. Never write BPM a second time.", BLUE, "#EFF6FA", 7.6)
-    add_arrow(axis, (.865, .47), (.865, .425), TEAL)
+    add_diamond(
+        axis,
+        .865,
+        .405,
+        .22,
+        .055,
+        "Pass 2 has usable BPM\nresult with M/H confidence?",
+        7.2,
+    )
+    add_arrow(axis, (.865, .47), (.865, .4325), TEAL)
+    add_box(
+        axis,
+        .535,
+        .30,
+        .21,
+        .065,
+        "No: restore original BPM; recalculate GAP against it.",
+        ORANGE,
+        PALE_ORANGE,
+        6.7,
+    )
+    add_box(
+        axis,
+        .755,
+        .30,
+        .21,
+        .065,
+        "Yes: keep BPM; write eligible GAP from pass 2.",
+        BLUE,
+        "#EFF6FA",
+        6.7,
+    )
+    add_arrow(axis, (.81, .39), (.745, .365), ORANGE)
+    add_arrow(axis, (.92, .39), (.865, .365), TEAL)
+    add_tag(axis, .775, .38, "NO", ORANGE)
+    add_tag(axis, .905, .38, "YES", TEAL)
 
     add_panel(axis, .025, .035, .48, .225, "GAP CONFIDENCE", BLUE, "#FBFCFE")
     add_box(

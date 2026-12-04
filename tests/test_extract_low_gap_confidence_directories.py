@@ -7,6 +7,28 @@ from tools import extract_low_gap_confidence_directories
 
 
 class ExtractLowGapConfidenceDirectoriesTests(unittest.TestCase):
+    def test_reads_low_confidence_entries_from_rollover_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            low_chart = root / "Artist - Low" / "song.txt"
+            report = root / "report.txt"
+            report.write_text(
+                f"Processed: 2026-12-01 10:00:00\nChart: {root / 'high.txt'}\n"
+                "Confidence: High\n",
+                encoding="utf-8",
+            )
+            report.with_name("report.part-002.txt").write_text(
+                f"Processed: 2026-12-01 10:01:00\nChart: {low_chart}\n"
+                "Confidence: Low\n",
+                encoding="utf-8",
+            )
+
+            directories = extract_low_gap_confidence_directories.low_confidence_directories(
+                report
+            )
+
+        self.assertEqual(directories, [(root / "Artist - Low").resolve()])
+
     def test_selects_low_gap_confidence_from_main_report(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

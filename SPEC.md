@@ -291,7 +291,14 @@ outcomes clear.
    in completion order. In every mode, update and flush both reports after
    each completed chart, so completed results are retained if later work
    fails or the run is interrupted. A chart interrupted before its report
-   entry is written may need to be retried.
+   entry is written may need to be retried. Limit each report part to 25 MiB
+   by default, configurable with `--report-max-size-mib`. Measure encoded
+   UTF-8 bytes and rotate before writing a complete chart entry that would
+   exceed the limit; never split an entry. An individual entry larger than
+   the limit may occupy an oversized part. Keep the requested path for part
+   one, name later parts `<stem>.part-002<extension>`, and repeat the report
+   header in each part. Rotate the review report independently with the same
+   size limit. On a new run, clear prior numbered parts for both output names.
 4. The review report includes eligible Medium/High GAP suggestions whose
    absolute correction is at least 1000 ms, and unresolved opening
    timing-drift warnings regardless of GAP suggestion eligibility. When BPM
@@ -323,8 +330,8 @@ outcomes clear.
    non-success exit status.
 7. Validate CLI constraints before processing: match threshold in `[0, 1]`,
    opening windows greater than zero, non-negative maximum GAP correction,
-   supported report level/device/batch-size choices, and `--write-bpm` only
-   with `--bpm`.
+   positive finite report part size, supported report level/device/batch-size
+   choices, and `--write-bpm` only with `--bpm`.
 8. There is no automatic resume or skip option. A new run overwrites its
    reports and starts from the beginning; users who want to retry only
    unfinished charts must preserve the old reports and use the retry-list
@@ -340,8 +347,9 @@ outcomes clear.
     source tree and writes one directory per chart that is missing from the
     report or whose status is not `Analysis complete`. Deduplicate directories
     that contain multiple charts and do not overwrite an existing output list
-    unless `--overwrite` is supplied. The generated list must be accepted as
-    `--source`.
+    unless `--overwrite` is supplied. Read the base report and its numbered
+    rollover parts. The low-confidence helper must also read all parts when
+    given the base path. The generated list must be accepted as `--source`.
 
 ## 8. Chart-writing safeguards
 
@@ -359,13 +367,17 @@ outcomes clear.
    does not bypass confidence, value, stale-chart, or other write safeguards,
    and does not enable writing by itself. `--write-bpm` implies `--write-gap`.
    If the BPM is updated, write BPM alone first, then reanalyze the chart with
-   the updated BPM. Use the second pass to verify BPM and calculate the GAP;
-   never write the first-pass GAP after changing BPM. Write GAP only from the
-   second pass, preserving the original pre-BPM backup across both writes. Do
-   not automatically write a second BPM suggestion. If reanalysis fails, retain
-   the BPM update and clearly report that GAP was not recalculated or written.
-   If no BPM update occurs, the first-pass GAP may be written normally. Do not
-   update if the chart's BPM has changed since analysis.
+   the provisional BPM. Accept that BPM only if the second pass completes and
+   produces a finite positive BPM estimate with Medium or High confidence. Do
+   not automatically apply a second BPM suggestion. If the second pass fails,
+   produces no usable BPM estimate, or returns Low/Not assessed confidence,
+   restore the original BPM and recalculate GAP against the restored chart.
+   Write GAP only from the analysis that matches the BPM left in the chart;
+   never write the first-pass GAP after changing BPM. Preserve the original
+   pre-BPM backup across the update, validation, any rollback, and GAP write.
+   If BPM rollback fails, withhold the GAP write and clearly report that the
+   provisional BPM remains. If no BPM update occurs, the first-pass GAP may be
+   written normally. Do not update if the chart's BPM has changed since analysis.
 4. If BPM is not updated and both GAP and BPM writes are enabled, combine any
    eligible first-pass changes into one chart update and one backup. When BPM
    is updated, follow the two-pass sequence in rule 3 and preserve the original

@@ -197,7 +197,8 @@ lists from analysis reports.
 `generate_retry_list.py` compares the original source tree with the main
 analysis report. It lists a song directory if any chart in that directory is
 missing from the report or has a status other than `Analysis complete`. This
-is useful after an interrupted run or when a chart worker failed:
+is useful after an interrupted run or when a chart worker failed. It reads the
+base report and all numbered rollover parts automatically:
 
 ```sh
 poetry run python tools/generate_retry_list.py \
@@ -215,10 +216,10 @@ preserved unless `--overwrite` is supplied.
 
 `extract_low_gap_confidence_directories.py` finds report entries whose GAP
 result has `Confidence: Low`. It accepts either the main analysis report or
-the companion review report, and writes one unique full song directory path per
-line. For the main report, it takes the directory from the chart path; for
-review entries without a chart path, it uses the audio path. BPM confidence
-does not affect selection.
+the companion review report, including all numbered rollover parts, and writes
+one unique full song directory path per line. For the main report, it takes the
+directory from the chart path; for review entries without a chart path, it uses
+the audio path. BPM confidence does not affect selection.
 
 ```sh
 poetry run python tools/extract_low_gap_confidence_directories.py \
@@ -304,8 +305,15 @@ absolute correction is at least 1,000 ms, every song that triggers the opening
 timing-drift warning described below, every song that triggers a later GAP
 recheck, every unresolved full-song GAP fallback, and every failed analysis
 with its chart path and failure reason.
-Both reports are updated after each song is processed.
-The command also prints progress and both report locations to the terminal.
+Both reports are updated after each song is processed. Each report part is
+limited to 25 MiB by default. When the next complete song entry would exceed
+the limit, the tool starts a numbered part such as `gap_report.part-002.txt`;
+it never splits a song's entry. Each part repeats the report header so it can
+be read on its own. The review report rolls over independently using the same
+limit. Set `--report-max-size-mib` to change the limit. On a new run, existing
+numbered parts for these report names are removed along with the reports being
+overwritten. The command prints the paths of any additional parts to the
+terminal.
 
 When an opening GAP estimate differs from the current `#GAP` by more than
 3,000 ms, the tool rechecks it using the existing 45-second middle and end BPM
@@ -465,6 +473,7 @@ chart's `#GAP` write attempt.
 | `--help` | — | Show the command-line options and exit. |
 | `--source` | Required | Directory containing charts and matching audio, or a UTF-8 text file listing song directories (one per line). Relative paths in a list file are resolved relative to that file. |
 | `--report` | Required | Text report path; an existing report at this path is overwritten. |
+| `--report-max-size-mib` | `25` | Maximum size of each report and review part before rollover. Entries are kept whole. |
 | `--report-level` | `all` | Report detail level: `all` for full diagnostics or `summary` for key results. |
 | `--language` | Automatic detection | WhisperX language code, such as `de` for German. |
 | `--model` | `medium` | WhisperX model name. |
@@ -522,12 +531,18 @@ If a BPM change is written, the tool first updates only `#BPM`, then reanalyzes
 the chart using that new tempo and uses the second pass to verify BPM and
 calculate the GAP to write. It never writes the stale first-pass GAP alongside
 a BPM change, and does not apply a second BPM correction automatically. The
-original chart backup is retained through both writes. Reports show original
-and current GAP and BPM values as adjacent pairs, including after a BPM update.
+proposed BPM remains provisional until the second pass returns a usable Medium
+or High confidence BPM estimate. If that check is Low, unavailable, or the
+second analysis fails, the tool restores the original BPM and recalculates GAP
+against the restored tempo before writing GAP. If it cannot restore the BPM,
+it withholds the GAP write and reports the failure. The original chart backup
+is retained through the update, validation, and any rollback. Reports show
+original and current GAP and BPM values as adjacent pairs, including after a
+BPM update or rollback.
 If the BPM is not changed, the first-pass GAP can be written normally. When
 only GAP is eligible, it is written from the first pass. If the second analysis
-fails, the BPM update remains, but GAP is not written; the report identifies
-the failed reanalysis.
+passes validation, its GAP result is written only if it passes the normal GAP
+confidence and size thresholds.
 Before changing a chart, the tool refreshes a sibling backup named
 `<chart-stem>.bak` (for example, `song.bak` for `song.txt`). If that backup
 already exists, it is moved into a `backups/` subdirectory before the latest

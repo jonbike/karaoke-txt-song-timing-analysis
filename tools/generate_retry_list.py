@@ -7,30 +7,43 @@ import argparse
 from pathlib import Path
 import sys
 
+try:
+    from .report_parts import report_parts
+except ImportError:
+    from report_parts import report_parts
+
 
 def unprocessed_directories(source: Path, report: Path) -> list[Path]:
     source = source.expanduser().resolve()
     report = report.expanduser().resolve()
     if not source.is_dir():
         raise ValueError(f"Source is not an existing directory: {source}")
-    if not report.is_file():
+    reports = report_parts(report)
+    if not reports:
         raise ValueError(f"Report is not an existing file: {report}")
 
     chart_statuses: dict[Path, str | None] = {}
     current_chart: Path | None = None
-    for line in report.read_text(encoding="utf-8").splitlines():
-        if line.startswith("Chart: "):
-            chart_text = line.removeprefix("Chart: ").strip()
-            current_chart = Path(chart_text).expanduser().resolve()
-            chart_statuses.setdefault(current_chart, None)
-        elif line.startswith("Status: ") and current_chart is not None:
-            chart_statuses[current_chart] = line.removeprefix("Status: ").strip()
+    for report_part in reports:
+        with report_part.open(encoding="utf-8-sig") as report_file:
+            for line in report_file:
+                if line.startswith("Chart: "):
+                    chart_text = line.removeprefix("Chart: ").strip()
+                    current_chart = Path(chart_text).expanduser().resolve()
+                    chart_statuses.setdefault(current_chart, None)
+                elif line.startswith("Status: ") and current_chart is not None:
+                    chart_statuses[current_chart] = (
+                        line.removeprefix("Status: ").strip()
+                    )
+        current_chart = None
 
     retry_directories: set[Path] = set()
     for chart in source.rglob("*.txt"):
         if not chart.is_file():
             continue
         resolved_chart = chart.resolve()
+        if resolved_chart in reports:
+            continue
         status = chart_statuses.get(resolved_chart)
         if status != "Analysis complete":
             retry_directories.add(resolved_chart.parent)
@@ -53,7 +66,7 @@ def main() -> int:
     parser.add_argument(
         "--report",
         required=True,
-        help="Main analysis report to compare against.",
+        help="Base analysis report to compare against, including rollover parts.",
     )
     parser.add_argument(
         "--output",
@@ -71,8 +84,12 @@ def main() -> int:
     report = Path(args.report).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
 
-    if output == report:
-        parser.error("--output must not be the same file as --report.")
+    try:
+        report_inputs = report_parts(report)
+    except OSError as exc:
+        parser.error(f"Could not inspect report parts: {exc}")
+    if output == report or output in report_inputs:
+        parser.error("--output must not overwrite an analysis report part.")
     if output == source:
         parser.error("--output must not be the source directory.")
     if source.is_dir() and output.is_relative_to(source):

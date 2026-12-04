@@ -339,11 +339,110 @@ class ChartWriteTests(unittest.TestCase):
             ):
                 result = analysis.reanalyze_after_bpm_update(first_pass, args)
 
-            self.assertIn("second analysis pass failed", result.gap_write_status)
-            self.assertIn("first-pass GAP was not written", result.gap_write_status)
+            self.assertIn("BPM was restored", result.gap_write_status)
+            self.assertIn(
+                "GAP recalculation against the original BPM failed",
+                result.gap_write_status,
+            )
+            self.assertIn(
+                "Rolled back the first-pass BPM update",
+                result.bpm_write_status,
+            )
             self.assertEqual(
                 chart_path.read_bytes(),
-                b"#TITLE:Song\n#GAP: 100\n#BPM: 120.600\n",
+                original,
+            )
+
+    def test_low_post_bpm_validation_rolls_back_and_recalculates_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            chart_path = Path(temporary_directory) / "song.txt"
+            original = b"#TITLE:Song\n#GAP: 100\n#BPM: 120\n"
+            chart_path.write_bytes(original)
+            first_pass = analysis.Analysis(
+                chart_path=chart_path,
+                audio_path=None,
+                old_gap_ms=100,
+                bpm=120,
+                status="Analysis complete",
+                suggested_bpm=120.6,
+                bpm_confidence="High",
+                suggested_gap_ms=500,
+                confidence="High",
+            )
+            provisional_verification = analysis.Analysis(
+                chart_path=chart_path,
+                audio_path=None,
+                old_gap_ms=100,
+                bpm=120.6,
+                status="Analysis complete",
+                suggested_bpm=80,
+                bpm_confidence="Low",
+                bpm_reason="Estimated BPM change exceeds the safety limit.",
+            )
+            restored_gap_pass = analysis.Analysis(
+                chart_path=chart_path,
+                audio_path=None,
+                old_gap_ms=100,
+                bpm=120,
+                status="Analysis complete",
+                suggested_gap_ms=220,
+                correction_ms=120,
+                confidence="High",
+            )
+            args = analysis.argparse.Namespace(
+                device="cpu",
+                debug=False,
+                bpm=True,
+                write_gap=True,
+                allow_small_updates=False,
+            )
+
+            def reanalyze(
+                path: Path,
+                passed_args: analysis.argparse.Namespace,
+            ) -> analysis.Analysis:
+                self.assertEqual(path, chart_path)
+                if passed_args.bpm:
+                    self.assertEqual(
+                        chart_path.read_bytes(),
+                        b"#TITLE:Song\n#GAP: 100\n#BPM: 120.600\n",
+                    )
+                    return provisional_verification
+                self.assertEqual(passed_args.write_bpm, False)
+                self.assertEqual(chart_path.read_bytes(), original)
+                return restored_gap_pass
+
+            with patch.object(
+                analysis,
+                "analyze_chart_with_cpu_fallback",
+                side_effect=reanalyze,
+            ):
+                bpm_was_updated = analysis.write_first_pass_chart_updates(
+                    first_pass,
+                    analysis.argparse.Namespace(
+                        write_bpm=True,
+                        write_gap=True,
+                    ),
+                )
+                self.assertTrue(bpm_was_updated)
+                result = analysis.reanalyze_after_bpm_update(first_pass, args)
+
+            self.assertEqual(
+                chart_path.read_bytes(),
+                b"#TITLE:Song\n#GAP: 220\n#BPM: 120\n",
+            )
+            self.assertEqual(chart_path.with_suffix(".bak").read_bytes(), original)
+            self.assertEqual(result.original_bpm, 120)
+            self.assertEqual(result.current_bpm, 120)
+            self.assertEqual(result.bpm_verification_baseline, 120.6)
+            self.assertEqual(result.bpm_confidence, "Low")
+            self.assertIn(
+                "Rolled back the first-pass BPM update",
+                result.bpm_write_status,
+            )
+            self.assertIn(
+                "Updated #GAP from 100 ms to 220 ms",
+                result.gap_write_status,
             )
 
     def test_skipped_bpm_update_writes_gap_from_first_pass(self) -> None:

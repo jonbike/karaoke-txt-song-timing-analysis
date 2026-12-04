@@ -9,6 +9,33 @@ from tools import generate_retry_list
 
 
 class GenerateRetryListTests(unittest.TestCase):
+    def test_combines_statuses_from_rollover_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "songs"
+            successful_directory = source / "artist" / "successful"
+            failed_directory = source / "artist" / "failed"
+            successful_directory.mkdir(parents=True)
+            failed_directory.mkdir(parents=True)
+            successful_chart = successful_directory / "successful.txt"
+            failed_chart = failed_directory / "failed.txt"
+            successful_chart.write_text("chart", encoding="utf-8")
+            failed_chart.write_text("chart", encoding="utf-8")
+
+            report = root / "report.txt"
+            report.write_text(
+                f"Chart: {successful_chart}\nStatus: Analysis complete\n",
+                encoding="utf-8",
+            )
+            report.with_name("report.part-002.txt").write_text(
+                f"Chart: {failed_chart}\nStatus: Analysis failed\n",
+                encoding="utf-8",
+            )
+
+            directories = generate_retry_list.unprocessed_directories(source, report)
+
+        self.assertEqual(directories, [failed_directory.resolve()])
+
     def test_selects_missing_and_failed_charts_by_unique_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
