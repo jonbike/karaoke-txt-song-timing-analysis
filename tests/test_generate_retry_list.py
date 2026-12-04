@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from karaoke_txt_song_timing_analysis import generate_retry_list
+from tools import generate_retry_list
 
 
 class GenerateRetryListTests(unittest.TestCase):

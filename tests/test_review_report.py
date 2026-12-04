@@ -208,7 +208,7 @@ class ReviewReportTests(unittest.TestCase):
             self.assertEqual(
                 review,
                 "Songs with recommended GAP corrections of at least 1,000 ms, "
-                "possible opening timing-drift warnings, or unresolved large "
+                "unresolved opening timing-drift warnings, or unresolved large "
                 "GAP rechecks\n\n"
                 "Audio: /audio/song.m4a\n"
                 "GAP Correction: +2537 ms\n"

@@ -133,8 +133,13 @@ outcomes clear.
    1000 ms across the span, with trend-fit residual MAD no greater than
    1000 ms. The warning indicates that BPM drift may be affecting the GAP
    estimate; it must not change the estimate, confidence, or write eligibility.
-   Include all warned songs in the companion review report, even when they
-   would not otherwise meet its GAP-correction inclusion criteria.
+   Keep the opening warning in the main report. Include it in the companion
+   review report when BPM was not assessed, BPM confidence is Low or
+   unavailable, or the confident BPM estimate changes tempo by at least the
+   0.10% BPM write threshold. When BPM confidence is Medium or High and the
+   estimated tempo change is below 0.10%, treat the opening-only warning as
+   resolved for review-list purposes; this must not remove the diagnostic from
+   the main report or alter GAP confidence or write eligibility.
 5. The default match threshold is `0.55`. When the opening correction is over
    3000 ms in magnitude, transcribe the targeted middle and end GAP-check
    windows to independently calculate GAP suggestions with the normal GAP
@@ -153,7 +158,32 @@ outcomes clear.
    drift, which may indicate a BPM mismatch. A proposed absolute correction
    above `--max-correction-ms` (default `15000`) is Low confidence and is
    withheld from normal GAP recommendations.
-6. GAP confidence rules:
+6. If the opening GAP evaluation, plus the standard middle/end recheck when
+   triggered, does not produce a Medium or High result, run a full-song GAP
+   fallback. This applies to any unresolved GAP result, not only corrections
+   above 3000 ms. When `--bpm` is enabled, reuse the opening and consecutive
+   full-song section alignments already collected for BPM. Otherwise, prepare
+   full-track vocals and transcribe consecutive sections of up to 45 seconds
+   after the opening window. Evaluate each section with the normal GAP
+   match-quality rules, using that section's own median offset as its baseline
+   so the current absolute correction limit does not reject section evidence.
+   Require at least two usable sections spanning at least 30 chart seconds.
+   Their estimated offsets must show no Theil-Sen timing trend exceeding
+   300 ms across the sampled span, and at least two sections spanning 30
+   seconds must agree within 300 ms. Combine matches from the agreeing
+   sections and apply the normal GAP confidence rules against the chart's
+   current `#GAP`, including `--max-correction-ms`; the fallback must not
+   bypass that final correction limit. If no qualifying section consensus is
+   available, retain Low confidence and withhold the GAP. Report fallback
+   samples, section evaluations, drift or agreement failures, and the final
+   outcome in the main report. Add unresolved fallback outcomes to the compact
+   review report. This fallback confirms a GAP only; it does not estimate or
+   write BPM. With BPM enabled, a successful fallback can satisfy the existing
+   GAP-confidence gate for a BPM write; it does not change the BPM estimate,
+   BPM confidence, or BPM size limits. BPM analysis reuses its existing
+   section transcription, so GAP fallback does not trigger a second full-song
+   transcription in that mode.
+7. GAP confidence rules:
    - Low if there are fewer than three ordered matches, fewer than two
      context-supported informative matches, no supported phrase group,
      weighted timing MAD above 1500 ms, or the absolute correction exceeds
@@ -161,7 +191,8 @@ outcomes clear.
    - High if there are at least five context-supported informative matches
      across at least two supported phrase groups, weighted MAD no greater than
      600 ms, and at least two strong supported matches. A strong match has
-     similarity at least `max(match threshold + 0.12, 0.67)`.
+     similarity at least `min(1.0, max(match threshold + 0.12, 0.67))`; the
+     cutoff cannot exceed the similarity scale's maximum of 1.0.
    - Otherwise Medium if there are at least three context-supported
      informative matches across at least two supported phrase groups and
      weighted MAD no greater than 1000 ms; otherwise Low.
@@ -262,11 +293,16 @@ outcomes clear.
    fails or the run is interrupted. A chart interrupted before its report
    entry is written may need to be retried.
 4. The review report includes eligible Medium/High GAP suggestions whose
-   absolute correction is at least 1000 ms, and every chart that triggers the
-   opening timing-drift warning, regardless of GAP suggestion eligibility. It
-   also includes large GAP rechecks that cannot calculate or confirm a GAP.
-   Omit a confirmed Medium/High recheck result when its final correction is
-   under 1000 ms, unless the chart has an opening timing-drift warning.
+   absolute correction is at least 1000 ms, and unresolved opening
+   timing-drift warnings regardless of GAP suggestion eligibility. When BPM
+   analysis is enabled, omit a warning-only review entry if BPM confidence is
+   Medium or High and the estimated tempo change is below the 0.10% BPM write
+   threshold. Keep the warning when BPM confidence is Low or unavailable, or
+   the estimated tempo change is at least 0.10%. The warning remains in the
+   main report in all cases. Also include large GAP rechecks that cannot
+   calculate or confirm a GAP. Omit a confirmed Medium/High recheck result
+   when its final correction is under 1000 ms, unless an unresolved opening
+   timing-drift warning remains.
    Format GAP review entries with only audio path, GAP correction, and
    confidence; summarize recheck outcomes in the confidence field.
 5. Include original and current GAP and BPM values as adjacent pairs, with the
@@ -357,8 +393,8 @@ A change conforms to this specification when:
   decision boundaries, including withheld and diagnostic-only cases.
 - Opening timing-drift warning behavior is tested at its thresholds, with an
   isolated-outlier negative case and a regression case based on real match
-  data; warned charts are verified to appear in the companion review report
-  without changing GAP confidence or write eligibility.
+  data; the warning remains in the main report, while the companion review
+  report uses reliable BPM evidence to omit a resolved warning-only entry.
 - WhisperX calls use the configured model, device, compute type, language, and
   batch size; one model instance is reused for all transcription windows
   within a song.

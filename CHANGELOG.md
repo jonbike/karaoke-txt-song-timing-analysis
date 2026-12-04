@@ -2,6 +2,17 @@
 
 Notable user-facing changes are listed here, grouped by project version.
 
+## 0.3.10
+
+- Add a full-song GAP fallback for unresolved opening and large-correction
+  checks, reusing BPM section alignments when `--bpm` is enabled.
+- Show GAP/BPM analysis stages, decisions, write outcomes, and CPU retries in
+  console progress output.
+- Suppress the repetitive Lightning checkpoint-migration message and Pyannote
+  informational/reproducibility messages without changing VAD behavior.
+- Move report helpers and the decision-diagram generator into `tools/`, and
+  document all analysis graphs and helper commands in the README.
+
 ## 0.3.9
 
 - Lower the default BPM write threshold from 0.35% to 0.10%; the GAP write

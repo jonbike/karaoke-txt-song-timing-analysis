@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import io
+import logging
 import math
 import multiprocessing
 import os
@@ -43,6 +44,7 @@ import threading
 import time
 import tomllib
 import traceback
+import warnings
 from collections import deque
 from collections.abc import Iterator
 from multiprocessing.process import BaseProcess
@@ -122,6 +124,8 @@ MAX_GAP_RECHECK_GAP_DIFFERENCE_MS = 300.0
 MIN_BPM_STRONG_SAMPLE_MATCHES = 40
 MAX_BPM_STRONG_SAMPLE_SPREAD_MS = 200.0
 BPM_AUDIO_SECTION_SECONDS = 45.0
+MIN_STRONG_MATCH_SIMILARITY = 0.67
+STRONG_MATCH_SIMILARITY_MARGIN = 0.12
 
 
 @dataclass
@@ -221,6 +225,11 @@ class Analysis:
     gap_recheck_status: str = ""
     gap_recheck_samples: list[BpmSample] = field(default_factory=list)
     gap_recheck_evaluations: list[GapRecheckEvaluation] = field(default_factory=list)
+    gap_fallback_triggered: bool = False
+    gap_fallback_status: str = ""
+    gap_fallback_samples: list[BpmSample] = field(default_factory=list)
+    gap_fallback_evaluations: list[GapRecheckEvaluation] = field(default_factory=list)
+    gap_fallback_notes: list[str] = field(default_factory=list)
     audio_duration: float | None = None
     audio_opening_seconds: float | None = None
     chart_opening_seconds: float | None = None
@@ -778,6 +787,16 @@ def transcribe_audio_windows(
         )
 
     if model is None:
+        logging.getLogger(
+            "lightning.pytorch.utilities.migration.utils"
+        ).setLevel(logging.WARNING)
+        logging.getLogger("whisperx.vads.pyannote").setLevel(logging.WARNING)
+        warnings.filterwarnings(
+            "ignore",
+            message=r"TensorFloat-32 \(TF32\) has been disabled.*",
+            category=UserWarning,
+            module=r"pyannote\.audio\.utils\.reproducibility",
+        )
         model = whisperx.load_model(
             model_name,
             device,
@@ -1309,6 +1328,17 @@ def count_supported_informative_phrases(
     return sum(count >= 2 for count in phrase_counts)
 
 
+def strong_match_similarity_threshold(match_threshold: float) -> float:
+    """Return the stronger-match cutoff, bounded by similarity's 1.0 maximum."""
+    return min(
+        1.0,
+        max(
+            match_threshold + STRONG_MATCH_SIMILARITY_MARGIN,
+            MIN_STRONG_MATCH_SIMILARITY,
+        ),
+    )
+
+
 def detect_gap_drift_warning(matches: list[Match]) -> str:
     """Flag a sustained opening offset trend that may confound the GAP estimate."""
     if len(matches) < MIN_GAP_DRIFT_MATCHES:
@@ -1384,7 +1414,7 @@ def evaluate_matches(
 
     strong_matches = [
         m for m in supported_matches
-        if m.similarity >= max(threshold + 0.12, 0.67)
+        if m.similarity >= strong_match_similarity_threshold(threshold)
     ]
 
     distinct_phrases = 0
@@ -1560,6 +1590,7 @@ def select_full_song_bpm_windows(
     audio_duration: float,
     opening_seconds: float,
     section_seconds: float = BPM_AUDIO_SECTION_SECONDS,
+    label_prefix: str = "BPM",
 ) -> list[tuple[str, float, float]]:
     """Divide the audio after the already-transcribed opening into sections."""
     if audio_duration <= 0 or section_seconds <= 0:
@@ -1573,14 +1604,14 @@ def select_full_song_bpm_windows(
         if duration < min(3.0, section_seconds * 0.6):
             break
         end = start + duration
-        label = f"BPM {section_number:02d} ({start:.0f}-{end:.0f}s)"
+        label = f"{label_prefix} {section_number:02d} ({start:.0f}-{end:.0f}s)"
         windows.append((label, start, duration))
         section_number += 1
         start = end
     return windows
 
 
-def collect_full_song_bpm_samples(
+def collect_full_song_timing_samples(
     *,
     chart_words: list[ChartWord],
     gap_ms: float,
@@ -1590,23 +1621,31 @@ def collect_full_song_bpm_samples(
     detected_language: str | None,
     args: argparse.Namespace,
     model: Any,
+    task_name: str = "BPM",
+    label_prefix: str = "BPM",
 ) -> tuple[list[BpmSample], list[BpmSampleDiagnostic], list[str]]:
-    """Transcribe and quality-check consecutive BPM sections across the song."""
-    windows = select_full_song_bpm_windows(audio_duration, opening_seconds)
+    """Transcribe and quality-check consecutive full-song timing sections."""
+    windows = select_full_song_bpm_windows(
+        audio_duration,
+        opening_seconds,
+        label_prefix=label_prefix,
+    )
     if not windows:
         return [], [], [
-            "No full-song BPM sections were available after the opening window."
+            f"No full-song {task_name} sections were available after the opening window."
         ]
 
     transcribed_windows: dict[str, list[AudioWord]] = {}
     sample_transcriptions: dict[str, str] = {}
     notes = [
-        f"BPM analysis covers the full {audio_duration:.1f}s track in "
+        f"{task_name} analysis covers the full {audio_duration:.1f}s track in "
         f"{len(windows)} additional sections of up to "
         f"{BPM_AUDIO_SECTION_SECONDS:.0f}s."
     ]
     try:
-        print("    WhisperX processing full-song BPM sections", flush=True)
+        console_progress(
+            f"WhisperX processing full-song {task_name} sections"
+        )
         (
             _,
             _,
@@ -1685,6 +1724,220 @@ def collect_full_song_bpm_samples(
         )
 
     return samples, diagnostics, notes
+
+
+def collect_full_song_bpm_samples(
+    *,
+    chart_words: list[ChartWord],
+    gap_ms: float,
+    audio_duration: float,
+    opening_seconds: float,
+    audio_path: Path,
+    detected_language: str | None,
+    args: argparse.Namespace,
+    model: Any,
+) -> tuple[list[BpmSample], list[BpmSampleDiagnostic], list[str]]:
+    """Collect BPM sections through the shared full-song timing sampler."""
+    return collect_full_song_timing_samples(
+        chart_words=chart_words,
+        gap_ms=gap_ms,
+        audio_duration=audio_duration,
+        opening_seconds=opening_seconds,
+        audio_path=audio_path,
+        detected_language=detected_language,
+        args=args,
+        model=model,
+    )
+
+
+def validate_gap_with_full_song_samples(
+    diagnostics: list[BpmSampleDiagnostic],
+    old_gap_ms: float,
+    threshold: float,
+    max_correction_ms: float,
+) -> tuple[
+    float | None,
+    str,
+    list[BpmSample],
+    list[GapRecheckEvaluation],
+]:
+    """Confirm a GAP using quality-checked, agreeing full-song sections."""
+    samples: list[BpmSample] = []
+    evaluations: list[GapRecheckEvaluation] = []
+    usable_diagnostics: dict[str, BpmSampleDiagnostic] = {}
+
+    for diagnostic in diagnostics:
+        offsets = [match.gap_ms for match in diagnostic.matches]
+        weights = gap_match_context_weights(diagnostic.matches)
+        baseline = weighted_median(offsets, weights) if offsets else old_gap_ms
+        suggested, correction, confidence, reason = evaluate_matches(
+            diagnostic.matches,
+            old_gap_ms=baseline,
+            threshold=threshold,
+            max_correction_ms=max_correction_ms,
+        )
+        if suggested is None or confidence not in {"High", "Medium"}:
+            evaluations.append(
+                GapRecheckEvaluation(
+                    label=diagnostic.label,
+                    suggested_gap_ms=suggested,
+                    correction_ms=(
+                        suggested - old_gap_ms
+                        if suggested is not None
+                        else correction
+                    ),
+                    confidence=confidence,
+                    reason=reason,
+                )
+            )
+            continue
+
+        sample = BpmSample(
+            label=diagnostic.label,
+            chart_time_seconds=weighted_median(
+                [match.chart.seconds for match in diagnostic.matches],
+                weights,
+            ),
+            offset_ms=suggested,
+            match_count=len(diagnostic.matches),
+            spread_ms=weighted_median(
+                [abs(offset - suggested) for offset in offsets],
+                weights,
+            ),
+        )
+        samples.append(sample)
+        usable_diagnostics[diagnostic.label] = diagnostic
+        evaluations.append(
+            GapRecheckEvaluation(
+                label=diagnostic.label,
+                suggested_gap_ms=suggested,
+                correction_ms=correction,
+                confidence=confidence,
+                reason=(
+                    "Section passed the normal GAP match-quality rules: "
+                    f"{reason}"
+                ),
+            )
+        )
+
+    if len(samples) < 2:
+        return (
+            None,
+            f"Full-song GAP fallback found only {len(samples)} reliable sections; "
+            "at least 2 are required.",
+            samples,
+            evaluations,
+        )
+
+    samples.sort(key=lambda sample: sample.chart_time_seconds)
+    span = samples[-1].chart_time_seconds - samples[0].chart_time_seconds
+    if span < 30.0:
+        return (
+            None,
+            f"Full-song GAP fallback sections span only {span:.1f}s; at least "
+            "30s are required.",
+            samples,
+            evaluations,
+        )
+
+    slopes = [
+        (second.offset_ms - first.offset_ms)
+        / (second.chart_time_seconds - first.chart_time_seconds)
+        for index, first in enumerate(samples)
+        for second in samples[index + 1:]
+        if second.chart_time_seconds - first.chart_time_seconds >= 10.0
+    ]
+    if not slopes:
+        return (
+            None,
+            "Full-song GAP fallback could not measure offset drift across its sections.",
+            samples,
+            evaluations,
+        )
+
+    slope_ms_per_second = statistics.median(slopes)
+    estimated_drift_ms = abs(slope_ms_per_second * span)
+    if estimated_drift_ms > MAX_GAP_RECHECK_GAP_DIFFERENCE_MS:
+        return (
+            None,
+            "Full-song GAP fallback found a timing-offset trend of about "
+            f"{estimated_drift_ms:.0f} ms across {span:.1f}s, above the "
+            f"{MAX_GAP_RECHECK_GAP_DIFFERENCE_MS:.0f} ms agreement limit; "
+            "this may indicate a BPM mismatch, so one GAP was not selected.",
+            samples,
+            evaluations,
+        )
+
+    # Keep only a consensus group whose section medians all agree within the
+    # same 300 ms tolerance used by the existing middle/end GAP verification.
+    consensus_groups: list[list[BpmSample]] = []
+    offset_sorted = sorted(samples, key=lambda sample: sample.offset_ms)
+    for start_index, first in enumerate(offset_sorted):
+        group = [
+            sample for sample in offset_sorted[start_index:]
+            if sample.offset_ms - first.offset_ms
+            <= MAX_GAP_RECHECK_GAP_DIFFERENCE_MS
+        ]
+        consensus_groups.append(group)
+    consensus = max(
+        consensus_groups,
+        key=lambda group: (
+            len(group),
+            max(sample.chart_time_seconds for sample in group)
+            - min(sample.chart_time_seconds for sample in group),
+        ),
+    )
+    consensus_span = (
+        max(sample.chart_time_seconds for sample in consensus)
+        - min(sample.chart_time_seconds for sample in consensus)
+    )
+    if len(consensus) < 2 or consensus_span < 30.0:
+        return (
+            None,
+            "Full-song GAP fallback could not find at least 2 agreeing sections "
+            f"spanning 30s (best group: {len(consensus)} sections over "
+            f"{consensus_span:.1f}s).",
+            samples,
+            evaluations,
+        )
+
+    consensus_labels = {sample.label for sample in consensus}
+    consensus_matches = [
+        match
+        for sample in consensus
+        for match in usable_diagnostics[sample.label].matches
+    ]
+    suggested, _correction, confidence, reason = evaluate_matches(
+        consensus_matches,
+        old_gap_ms=old_gap_ms,
+        threshold=threshold,
+        max_correction_ms=max_correction_ms,
+    )
+    if suggested is None or confidence not in {"High", "Medium"}:
+        return (
+            None,
+            "Full-song GAP fallback sections agreed, but their combined matches "
+            f"did not pass the normal GAP confidence rules: {reason}",
+            samples,
+            evaluations,
+        )
+
+    excluded_labels = [
+        sample.label for sample in samples if sample.label not in consensus_labels
+    ]
+    excluded_text = (
+        f" Excluded sections outside the consensus: {', '.join(excluded_labels)}."
+        if excluded_labels
+        else ""
+    )
+    return (
+        suggested,
+        f"Full-song GAP fallback passed with {len(consensus)} agreeing sections "
+        f"over {consensus_span:.1f}s; {confidence} confidence. {reason}"
+        f"{excluded_text}",
+        samples,
+        evaluations,
+    )
 
 
 def validate_gap_with_later_samples(
@@ -2118,6 +2371,90 @@ def probe_audio_duration_seconds(audio_path: Path) -> float:
     return duration
 
 
+def console_progress(message: str) -> None:
+    """Print a stage update directly to the user's console."""
+    progress_stream = sys.__stdout__ or sys.stdout
+    print(f"[Song Analysis] {message}", file=progress_stream, flush=True)
+
+
+def format_gap_progress_result(
+    suggested_gap_ms: float | None,
+    correction_ms: float | None,
+    confidence: str,
+) -> str:
+    """Summarize a GAP result for console progress output."""
+    if suggested_gap_ms is None:
+        return f"no reliable estimate; confidence {confidence}"
+    if correction_ms is None:
+        return f"{suggested_gap_ms:.0f} ms; confidence {confidence}"
+    return (
+        f"{suggested_gap_ms:.0f} ms, correction {correction_ms:+.0f} ms; "
+        f"confidence {confidence}"
+    )
+
+
+def console_write_decision(
+    field_name: str,
+    result: Analysis,
+    status: str,
+    allow_small_updates: bool,
+) -> None:
+    """Report a chart write outcome and its numeric threshold on the console."""
+    threshold_result = ""
+    if status.startswith(f"Updated {field_name} "):
+        if (
+            field_name == "#GAP"
+            and result.old_gap_ms is not None
+            and math.isfinite(result.old_gap_ms)
+        ):
+            proposed = (
+                float(f"{result.suggested_gap_ms:.0f}")
+                if result.suggested_gap_ms is not None
+                else result.old_gap_ms
+            )
+            change = abs(proposed - result.old_gap_ms)
+            threshold = MIN_GAP_WRITE_CHANGE_MS
+            threshold_units = "ms"
+        elif (
+            field_name == "#BPM"
+            and result.bpm is not None
+            and math.isfinite(result.bpm)
+            and result.bpm > 0
+        ):
+            proposed = (
+                float(f"{result.suggested_bpm:.3f}")
+                if result.suggested_bpm is not None
+                else result.bpm
+            )
+            change = abs(proposed - result.bpm) / result.bpm * 100
+            threshold = MIN_BPM_WRITE_CHANGE_PERCENT
+            threshold_units = "%"
+        else:
+            change = threshold = 0.0
+            threshold_units = ""
+
+        if threshold_units:
+            precision = 1 if threshold_units == "ms" else 3
+            if change < threshold and allow_small_updates:
+                threshold_result = (
+                    f"normal threshold bypassed ({change:.{precision}f} "
+                    f"{threshold_units} < {threshold:.{precision}f} "
+                    f"{threshold_units} via "
+                    "--allow-small-updates); "
+                )
+            else:
+                threshold_result = (
+                    f"write threshold met ({change:.{precision}f} "
+                    f"{threshold_units} >= {threshold:.{precision}f} "
+                    f"{threshold_units}); "
+                )
+
+    console_progress(
+        f"{field_name} write for {result.chart_path.name}: "
+        f"{threshold_result}{status}"
+    )
+
+
 def analyze_chart(
     chart_path: Path,
     args: argparse.Namespace,
@@ -2148,6 +2485,7 @@ def analyze_chart(
     )
     audio_opening_seconds, _ = opening_windows
 
+    console_progress(f"Preparing opening GAP analysis: {chart_path.name}")
     with tempfile.TemporaryDirectory(prefix="karaoke-demucs-") as temporary:
         try:
             demucs_input_path = audio_path
@@ -2319,6 +2657,7 @@ def _analyze_chart_with_audio(
     )
     analysis.matches = matches
 
+    console_progress(f"Calculating opening GAP: {chart_path.name}")
     suggested, correction, confidence, reason = evaluate_matches(
         matches,
         old_gap_ms=gap_ms,
@@ -2331,6 +2670,10 @@ def _analyze_chart_with_audio(
     analysis.confidence = confidence
     analysis.reason = reason
     analysis.gap_drift_warning = detect_gap_drift_warning(matches)
+    console_progress(
+        "Opening GAP assessment: "
+        + format_gap_progress_result(suggested, correction, confidence)
+    )
     if not opening_audio_words:
         analysis.reason = (
             f"No aligned opening audio word timestamps were returned "
@@ -2346,23 +2689,54 @@ def _analyze_chart_with_audio(
     if large_opening_correction:
         analysis.gap_opening_estimate_ms = suggested
         analysis.gap_opening_correction_ms = correction
-        progress_stream = sys.__stdout__ or sys.stdout
-        print(
+        console_progress(
             f"GAP retry: opening correction is {correction:+.0f} ms "
             f"(over {GAP_RECHECK_TRIGGER_MS:.0f} ms); checking middle and end "
-            f"sections for {chart_path.name}.",
-            file=progress_stream,
-            flush=True,
+            f"sections for {chart_path.name}."
+        )
+    else:
+        recheck_reason = (
+            f"opening correction {correction:+.0f} ms is within the "
+            f"{GAP_RECHECK_TRIGGER_MS:.0f} ms trigger"
+            if correction is not None
+            else "no opening correction was available"
+        )
+        console_progress(
+            f"Targeted middle/end GAP recheck not triggered: {recheck_reason}."
         )
 
-    if not args.bpm and not large_opening_correction:
+    opening_gap_needs_fallback = (
+        suggested is None or confidence not in {"High", "Medium"}
+    )
+    if (
+        not args.bpm
+        and not large_opening_correction
+        and not opening_gap_needs_fallback
+    ):
         analysis.bpm_reason = "BPM analysis disabled; pass --bpm to enable."
+        console_progress(
+            "Full-song GAP fallback not needed: opening GAP confidence is "
+            f"{analysis.confidence}."
+        )
+        console_progress(
+            "Final GAP decision: "
+            + format_gap_progress_result(
+                analysis.suggested_gap_ms,
+                analysis.correction_ms,
+                analysis.confidence,
+            )
+        )
+        if not args.write_gap:
+            console_progress(
+                f"#GAP write not requested for {chart_path.name}; "
+                "chart remains unchanged."
+            )
         return analysis
 
     gap_for_sampling = suggested if suggested is not None else gap_ms
     if args.bpm and confidence == "Low":
         analysis.bpm_sample_notes.append(
-            "GAP confidence is Low; BPM samples will still be attempted. "
+            "Opening GAP confidence was Low; BPM samples will still be attempted. "
             + (
                 "Using the diagnostic estimated GAP to locate section lyrics."
                 if suggested is not None
@@ -2371,12 +2745,13 @@ def _analyze_chart_with_audio(
         )
     elif args.bpm and confidence == "Not assessed":
         analysis.bpm_sample_notes.append(
-            "GAP confidence was not assessed; using the chart's current #GAP "
+            "Opening GAP confidence was not assessed; using the chart's current #GAP "
             "to locate section lyrics."
         )
 
-    # GAP retry keeps its targeted middle/end windows. BPM uses a separate
-    # full-song pass below, divided into consecutive 45-second sections.
+    # GAP retry keeps its targeted middle/end windows. Full-song fallback
+    # sections are collected later only if those checks leave GAP confidence
+    # unresolved; BPM uses the same section collector when requested.
     later_samples: list[BpmSample] = []
     later_diagnostics: list[BpmSampleDiagnostic] = []
     selection_notes: list[str] = []
@@ -2384,13 +2759,16 @@ def _analyze_chart_with_audio(
     later_audio_duration = duration
     full_vocals_temporary: Any | None = None
     full_track_preparation_error = ""
-    if large_opening_correction and not args.bpm:
+    if (
+        not args.bpm
+        and (large_opening_correction or opening_gap_needs_fallback)
+    ):
         try:
             full_vocals_temporary = tempfile.TemporaryDirectory(
                 prefix="karaoke-gap-recheck-"
             )
             print(
-                f"    Demucs processing full track for GAP recheck: "
+                f"    Demucs processing full track for GAP retry/fallback: "
                 f"{chart_path.name}",
                 flush=True,
             )
@@ -2400,9 +2778,10 @@ def _analyze_chart_with_audio(
                 Path(full_vocals_temporary.name),
             )
             later_audio_duration = probe_audio_duration_seconds(audio_path)
+            analysis.audio_duration = later_audio_duration
         except Exception as exc:
             full_track_preparation_error = (
-                "Could not prepare the full track for the later GAP check: "
+                "Could not prepare the full track for later GAP analysis: "
                 f"{type(exc).__name__}: {exc}."
             )
             if args.debug:
@@ -2429,10 +2808,8 @@ def _analyze_chart_with_audio(
             )
             if args.debug:
                 later_sample_error += "\n" + traceback.format_exc()
-    if full_vocals_temporary is not None:
-        full_vocals_temporary.cleanup()
-
     if args.bpm:
+        console_progress(f"Performing full-song BPM analysis: {chart_path.name}")
         opening_sample, opening_sample_note = evaluate_bpm_section(
             "Opening",
             matches,
@@ -2482,6 +2859,18 @@ def _analyze_chart_with_audio(
             analysis.bpm_confidence,
             analysis.bpm_reason,
         ) = estimate_bpm_from_samples(bpm_samples, bpm)
+        bpm_summary = (
+            "no reliable #BPM suggestion"
+            if analysis.suggested_bpm is None
+            else f"suggested #BPM {analysis.suggested_bpm:.3f}"
+        )
+        if analysis.bpm_correction is not None and bpm > 0:
+            bpm_change_percent = analysis.bpm_correction / bpm * 100
+            bpm_summary += f", change {bpm_change_percent:+.2f}%"
+        console_progress(
+            f"BPM calculation complete: {bpm_summary}; "
+            f"confidence {analysis.bpm_confidence}."
+        )
 
     if large_opening_correction:
         analysis.gap_recheck_samples = later_samples
@@ -2530,13 +2919,145 @@ def _analyze_chart_with_audio(
                 f"Large opening correction was not confirmed. {reason}; "
                 f"{recheck_status}"
             )
+            console_progress(
+                f"Middle/end GAP recheck did not confirm the opening estimate "
+                f"for {chart_path.name}; GAP confidence is Low."
+            )
         else:
             analysis.reason = (
                 f"Later GAP validation passed. Opening estimate: {reason}"
             )
+            console_progress(
+                f"Middle/end GAP recheck confirmed a result: "
+                + format_gap_progress_result(
+                    analysis.suggested_gap_ms,
+                    analysis.correction_ms,
+                    analysis.confidence,
+                )
+            )
         analysis.gap_recheck_status = recheck_status
         if not args.bpm:
             analysis.bpm_reason = "BPM analysis disabled; pass --bpm to enable."
+
+    if (
+        analysis.suggested_gap_ms is None
+        or analysis.confidence not in {"High", "Medium"}
+    ):
+        analysis.gap_fallback_triggered = True
+        console_progress(
+            "GAP fallback: normal GAP checks did not produce a Medium or High "
+            f"result; running full-song GAP fallback calculation for "
+            f"{chart_path.name}."
+        )
+
+        fallback_diagnostics: list[BpmSampleDiagnostic] = []
+        fallback_preparation_error = ""
+        if args.bpm:
+            # BPM already transcribed these sections; reuse their alignments.
+            fallback_diagnostics = analysis.bpm_sample_diagnostics
+        else:
+            fallback_diagnostics.append(
+                BpmSampleDiagnostic(
+                    label="Opening",
+                    audio_start=0.0,
+                    audio_end=min(duration, audio_opening_seconds),
+                    chart_words=opening_chart_words,
+                    transcription=opening_transcriptions.get("opening", ""),
+                    aligned_words=opening_audio_words,
+                    matches=matches,
+                )
+            )
+            if full_track_preparation_error:
+                fallback_preparation_error = full_track_preparation_error
+            else:
+                try:
+                    _full_song_samples, full_song_diagnostics, full_song_notes = (
+                        collect_full_song_timing_samples(
+                            chart_words=chart_words,
+                            gap_ms=gap_for_sampling,
+                            audio_duration=later_audio_duration,
+                            opening_seconds=audio_opening_seconds,
+                            audio_path=later_audio_path,
+                            detected_language=detected_language,
+                            args=args,
+                            model=transcription_model,
+                            task_name="GAP fallback",
+                            label_prefix="GAP",
+                        )
+                    )
+                    fallback_diagnostics.extend(full_song_diagnostics)
+                    analysis.gap_fallback_notes = [
+                        note for note in full_song_notes
+                        if (
+                            "covers the full" in note
+                            or "transcription failed:" in note
+                            or note.startswith("No full-song ")
+                        )
+                    ]
+                except Exception as exc:
+                    fallback_preparation_error = (
+                        "Could not collect full-song GAP fallback samples: "
+                        f"{type(exc).__name__}: {exc}."
+                    )
+                    if args.debug:
+                        fallback_preparation_error += "\n" + traceback.format_exc()
+
+        if fallback_preparation_error:
+            fallback_gap = None
+            fallback_status = fallback_preparation_error
+            fallback_samples: list[BpmSample] = []
+            fallback_evaluations: list[GapRecheckEvaluation] = []
+        else:
+            (
+                fallback_gap,
+                fallback_status,
+                fallback_samples,
+                fallback_evaluations,
+            ) = validate_gap_with_full_song_samples(
+                fallback_diagnostics,
+                old_gap_ms=gap_ms,
+                threshold=args.match_threshold,
+                max_correction_ms=args.max_correction_ms,
+            )
+
+        analysis.gap_fallback_samples = fallback_samples
+        analysis.gap_fallback_evaluations = fallback_evaluations
+        analysis.gap_fallback_status = fallback_status
+        if fallback_gap is not None:
+            analysis.suggested_gap_ms = fallback_gap
+            analysis.correction_ms = fallback_gap - gap_ms
+            analysis.confidence = (
+                "High" if "High confidence" in fallback_status else "Medium"
+            )
+            analysis.reason = (
+                f"{fallback_status} Previous GAP result: {analysis.reason}"
+            )
+            console_progress(
+                "Full-song GAP fallback confirmed a result: "
+                + format_gap_progress_result(
+                    analysis.suggested_gap_ms,
+                    analysis.correction_ms,
+                    analysis.confidence,
+                )
+            )
+        else:
+            analysis.confidence = "Low"
+            analysis.reason = (
+                f"{analysis.reason} Full-song GAP fallback could not confirm a "
+                f"GAP: {fallback_status}"
+            ).strip()
+            console_progress(
+                f"Full-song GAP fallback could not confirm a result for "
+                f"{chart_path.name}; GAP confidence is Low."
+            )
+    else:
+        console_progress(
+            "Full-song GAP fallback not needed: normal GAP checks produced "
+            f"{analysis.confidence} confidence."
+        )
+
+    if full_vocals_temporary is not None:
+        full_vocals_temporary.cleanup()
 
     if (
         args.bpm
@@ -2549,6 +3070,28 @@ def _analyze_chart_with_audio(
         analysis.bpm_reason += (
             f" GAP confidence is {analysis.confidence}; "
             "BPM result is diagnostic only."
+        )
+
+    final_gap_context = (
+        "after BPM sampling and GAP validation"
+        if args.bpm
+        else "after GAP validation"
+    )
+    console_progress(
+        f"Final GAP decision {final_gap_context}: "
+        + format_gap_progress_result(
+            analysis.suggested_gap_ms,
+            analysis.correction_ms,
+            analysis.confidence,
+        )
+    )
+    if not args.write_gap:
+        console_progress(
+            f"#GAP write not requested for {chart_path.name}; chart remains unchanged."
+        )
+    if args.bpm and not args.write_bpm:
+        console_progress(
+            f"#BPM write not requested for {chart_path.name}; chart remains unchanged."
         )
 
     return analysis
@@ -2716,9 +3259,8 @@ def analyze_chart_with_cpu_fallback(
         return result
 
     gpu_error = cuda_failure_reason(result)
-    print(
-        f"    CUDA/GPU error; retrying on CPU: {chart_path.name}",
-        flush=True,
+    console_progress(
+        f"CUDA/GPU attempt failed; retrying on CPU: {chart_path.name}"
     )
     cpu_args = argparse.Namespace(**vars(args))
     cpu_args.device = "cpu"
@@ -2810,7 +3352,7 @@ def analyze_charts_on_both_devices(
         active_jobs[future] = (chart_path, device, gpu_error)
         active_devices.add(device)
         label = "CPU retry" if gpu_error else f"{device.upper()} worker"
-        print(f"[{label}] Analyzing: {chart_path}", flush=True)
+        print(f"\n[{label}] Analyzing: {chart_path}", flush=True)
 
     try:
         while remaining_charts or cpu_retries or active_jobs:
@@ -2841,9 +3383,9 @@ def analyze_charts_on_both_devices(
                     gpu_error = cuda_failure_reason(output.analysis)
                     if output.logs:
                         print(output.logs, end="", flush=True)
-                    print(
-                        f"CUDA/GPU error; queueing CPU retry: {chart_path.name}",
-                        flush=True,
+                    console_progress(
+                        f"CUDA/GPU attempt failed; queueing CPU retry: "
+                        f"{chart_path.name}"
                     )
                     cpu_retries.appendleft((chart_path, gpu_error))
                 else:
@@ -3309,6 +3851,10 @@ def reanalyze_after_bpm_update(
 ) -> Analysis:
     """Recalculate GAP and verify BPM after a successful BPM chart update."""
     chart_path = first_pass.chart_path
+    console_progress(
+        f"#BPM was updated; starting the second pass to recalculate GAP and "
+        f"verify BPM: {chart_path.name}"
+    )
     backup_path = chart_path.with_suffix(".bak")
     try:
         preserved_backup = backup_path.read_bytes()
@@ -3384,6 +3930,20 @@ def reanalyze_after_bpm_update(
             preserved_backup=preserved_backup,
             allow_small_updates=getattr(args, "allow_small_updates", False),
         )
+    console_progress(
+        "Post-BPM pass complete: "
+        + format_gap_progress_result(
+            result.suggested_gap_ms,
+            result.correction_ms,
+            result.confidence,
+        )
+    )
+    console_write_decision(
+        "#GAP",
+        result,
+        result.gap_write_status,
+        getattr(args, "allow_small_updates", False),
+    )
     return result
 
 
@@ -3398,12 +3958,28 @@ def write_first_pass_chart_updates(result: Analysis, args: argparse.Namespace) -
             result,
             allow_small_updates=getattr(args, "allow_small_updates", False),
         )
+        console_write_decision(
+            "#BPM",
+            result,
+            result.bpm_write_status,
+            getattr(args, "allow_small_updates", False),
+        )
         if result.bpm_write_status.startswith("Updated #BPM "):
+            console_progress(
+                f"Deferring #GAP write until post-BPM recalculation: "
+                f"{result.chart_path.name}"
+            )
             return True
     if args.write_gap:
         result.gap_write_status = write_gap_update(
             result,
             allow_small_updates=getattr(args, "allow_small_updates", False),
+        )
+        console_write_decision(
+            "#GAP",
+            result,
+            result.gap_write_status,
+            getattr(args, "allow_small_updates", False),
         )
     return False
 
@@ -3632,6 +4208,8 @@ def format_summary_report(
                     f"{format_ms(evaluation.suggested_gap_ms)}; "
                     f"confidence {evaluation.confidence}; {evaluation.reason}"
                 )
+        if result.gap_fallback_triggered:
+            lines.append(f"GAP fallback: {result.gap_fallback_status}")
         if args.bpm:
             if (
                 result.suggested_bpm is not None
@@ -3854,6 +4432,37 @@ def format_report(
                 f"GAP verification result: "
                 f"{result.gap_recheck_status or 'Not completed.'}"
             )
+        if result.gap_fallback_triggered:
+            lines.append(
+                "GAP fallback (triggered because normal GAP checks did not "
+                "produce Medium or High confidence):"
+            )
+            if result.gap_fallback_samples:
+                lines.append(
+                    "Sample | Chart time | Median offset | Matches | Offset MAD"
+                )
+                for sample in result.gap_fallback_samples:
+                    lines.append(
+                        f"{sample.label:24} | "
+                        f"{sample.chart_time_seconds:8.2f}s | "
+                        f"{sample.offset_ms:+8.0f} ms | "
+                        f"{sample.match_count:7d} | "
+                        f"{sample.spread_ms:8.0f} ms"
+                    )
+            for evaluation in result.gap_fallback_evaluations:
+                lines.append(
+                    f"{evaluation.label} GAP fallback evaluation: "
+                    f"{format_ms(evaluation.suggested_gap_ms)}; "
+                    f"confidence {evaluation.confidence}; {evaluation.reason}"
+                )
+            lines.extend(
+                f"GAP fallback note: {note}"
+                for note in result.gap_fallback_notes
+            )
+            lines.append(
+                f"GAP fallback result: "
+                f"{result.gap_fallback_status or 'Not completed.'}"
+            )
         if args.write_gap:
             lines.append(f"#GAP write: {result.gap_write_status}")
         if args.write_bpm:
@@ -4055,8 +4664,56 @@ def format_report(
     return "\n".join(lines)
 
 
-def format_review_report_entry(result: Analysis) -> str:
+def opening_drift_warning_needs_review(
+    result: Analysis,
+    bpm_enabled: bool,
+) -> bool:
+    """Keep an opening drift warning unless reliable BPM analysis clears it."""
+    if not result.gap_drift_warning:
+        return False
+    if result.bpm_confidence not in {"High", "Medium"} or not bpm_enabled:
+        return True
+
+    bpm_baseline = (
+        result.current_bpm if result.current_bpm is not None else result.bpm
+    )
+    bpm_correction = result.bpm_correction
+    if (
+        bpm_correction is None
+        and result.suggested_bpm is not None
+        and bpm_baseline is not None
+    ):
+        bpm_correction = result.suggested_bpm - bpm_baseline
+    if (
+        bpm_baseline is None
+        or not math.isfinite(bpm_baseline)
+        or bpm_baseline <= 0
+        or bpm_correction is None
+        or not math.isfinite(bpm_correction)
+    ):
+        return True
+
+    change_percent = abs(bpm_correction) / bpm_baseline * 100
+    is_below_write_threshold = (
+        change_percent < MIN_BPM_WRITE_CHANGE_PERCENT
+        and not math.isclose(
+            change_percent,
+            MIN_BPM_WRITE_CHANGE_PERCENT,
+            rel_tol=1e-12,
+        )
+    )
+    return not is_below_write_threshold
+
+
+def format_review_report_entry(
+    result: Analysis,
+    bpm_enabled: bool = False,
+) -> str:
     """Format a compact review entry for a failure, large correction, or drift."""
+    include_drift_warning = opening_drift_warning_needs_review(
+        result,
+        bpm_enabled,
+    )
     failed_analysis = result.status == "Analysis failed"
     eligible_gap = (
         result.audio_path is not None
@@ -4071,13 +4728,18 @@ def format_review_report_entry(result: Analysis) -> str:
         and result.correction_ms is not None
         and math.isfinite(result.correction_ms)
         and abs(result.correction_ms) < 1000
-        and not result.gap_drift_warning
+        and not include_drift_warning
+    )
+    fallback_needs_review = (
+        result.gap_fallback_triggered
+        and result.confidence not in {"High", "Medium"}
     )
     if (
         not failed_analysis
         and not eligible_gap
-        and not result.gap_drift_warning
+        and not include_drift_warning
         and not recheck_needs_review
+        and not fallback_needs_review
     ):
         return ""
 
@@ -4093,7 +4755,12 @@ def format_review_report_entry(result: Analysis) -> str:
             f"Reason: {failure_reason}",
         ])
 
-    has_gap_review = eligible_gap or recheck_needs_review or bool(result.gap_drift_warning)
+    has_gap_review = (
+        eligible_gap
+        or recheck_needs_review
+        or fallback_needs_review
+        or include_drift_warning
+    )
     if has_gap_review:
         if result.correction_ms is None or not math.isfinite(result.correction_ms):
             correction_text = "GAP Correction: Not calculated"
@@ -4102,12 +4769,12 @@ def format_review_report_entry(result: Analysis) -> str:
                 f"GAP Correction: {result.correction_ms:+.0f} ms"
             )
             if (
-                result.gap_recheck_triggered
+                (result.gap_recheck_triggered or result.gap_fallback_triggered)
                 and result.confidence not in {"High", "Medium"}
             ):
                 correction_text += " (withheld)"
             elif (
-                result.gap_drift_warning
+                include_drift_warning
                 and not eligible_gap
                 and not result.gap_recheck_triggered
             ):
@@ -4131,12 +4798,23 @@ def format_review_report_entry(result: Analysis) -> str:
                 detail = "retry did not confirm opening estimate"
             else:
                 detail = "retry could not confirm GAP"
+            if result.gap_fallback_triggered:
+                detail += (
+                    "; full-song fallback confirmed GAP"
+                    if result.confidence in {"High", "Medium"}
+                    else "; full-song fallback could not confirm GAP"
+                )
             confidence_text += f" ({detail})"
-        elif result.gap_drift_warning:
+        elif result.gap_fallback_triggered:
+            if result.confidence in {"High", "Medium"}:
+                confidence_text += " (full-song fallback confirmed GAP)"
+            else:
+                confidence_text += " (full-song fallback could not confirm GAP)"
+        elif include_drift_warning:
             confidence_text += " (opening timing-drift warning)"
         if (
             result.gap_recheck_triggered
-            and result.gap_drift_warning
+            and include_drift_warning
             and "timing drift" not in confidence_text.casefold()
         ):
             confidence_text += "; opening timing-drift warning"
@@ -4438,7 +5116,7 @@ def main() -> int:
             report_file.write(format_report([], args))
             review_report_file.write(
                 "Songs with recommended GAP corrections of at least 1,000 ms, "
-                "possible opening timing-drift warnings, or unresolved large "
+                "unresolved opening timing-drift warnings, or unresolved large "
                 "GAP rechecks\n\n"
             )
             song_durations: list[float] = []
@@ -4448,7 +5126,9 @@ def main() -> int:
                 report_file.write(
                     format_report([result], args, include_header=False)
                 )
-                review_report_file.write(format_review_report_entry(result))
+                review_report_file.write(
+                    format_review_report_entry(result, bpm_enabled=args.bpm)
+                )
                 report_file.flush()
                 review_report_file.flush()
 
@@ -4514,7 +5194,7 @@ def main() -> int:
                         else "calculating"
                     )
                     print(
-                        f"[{index}/{len(chart_paths)} Estimated End {end_text}] "
+                        f"\n[{index}/{len(chart_paths)} Estimated End {end_text}] "
                         f"Analyzing: {chart_path}"
                     )
                     song_started_at = time.monotonic()

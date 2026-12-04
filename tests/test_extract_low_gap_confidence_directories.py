@@ -3,9 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from karaoke_txt_song_timing_analysis import (
-    extract_low_gap_confidence_directories,
-)
+from tools import extract_low_gap_confidence_directories
 
 
 class ExtractLowGapConfidenceDirectoriesTests(unittest.TestCase):
